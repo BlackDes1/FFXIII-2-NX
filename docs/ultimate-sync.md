@@ -147,3 +147,21 @@ console in that run) and 27.2 fps (GPU 26.6 ms). With the cache v6 the first run
 `out/console/repo/tools/join_tails.py` reads those ends and joins them into a new cache for the package.
 
 **Known limits:** the player's test route covers New Bodhum, the beach and its cutscene. New areas can still compile shaders at the first visit.
+
+## Builders and release 1.2 (2026-12-30)
+
+**A fresh code generation is the tested one.** The builder's steps (rexglue per module, `ffxiii2_post_codegen_modules.py`, `post_codegen.py`,
+`dead_lr_stores.py --restore`, `hook_bypass_check.py`) give the code of the console-tested tree except 1,091 of 7 million lines, all from the base's
+newer steps (ports 2096-2218, now in). Windows and Linux give the same bytes.
+
+**The PGO profile fitted one folder only.** GCC looks a function up by its source file's path, so every build from GitHub lost most of the profile
+without a word. `tools/relative_compile.py` (the compiler launcher of the Switch build) makes the paths relative; `tools/pgo_for_gcc.py` makes the
+profile of GCC 16.1 usable for 16.2, which devkitPro installs now. A profile has to be recorded with a build made this way
+(`build_switch.cmd -PgoGenerate`).
+
+**Issues #4 and #6 (faces that vanish, a transparent Serah).** Tested in the worst case, without any shader cache: the game loads longer, then draws
+every character whole; no draw without a shader in the log. A shader that is not ready is replaced by its generic variant now, not left out.
+
+**Linux and macOS:** `build_switch.sh`, `tools/gh/build_switch.py`; their tools by `tools/gh/build_host_tools.sh`. Tested: Linux x64 from the game
+files to an NRO that starts on the console; on macOS (both kinds) the tools, devkitPro and the code generator with an executable of our own
+(`tools/tests/tiny_xex.py`), not a whole build with the game.
