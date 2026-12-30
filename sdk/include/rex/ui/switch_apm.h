@@ -44,15 +44,13 @@ void RexSwitchApmApply(void);
 void RexSwitchApmWatch(void);
 
 /* FFXIII-2-Native-Switch (2026-11-10, ffns_cpu_mhz): the CPU clock through clkrst, no sysmodule. Set the wanted MHz
- * (0 = the console's own; clamped to 1020..1785), the one-second tick applies and re-applies it, Restore at exit. */
+ * (0 = the console's own; clamped to 1020..1785), the one-second tick starts the thread that keeps it, Restore at exit. */
 void RexSwitchApmSetCpuMhz(int mhz);
 /* 2026-11-12, ffns_gpu_mhz: the GPU clock the same way: 537 = 537.6 MHz, 0 = the console's own. */
 void RexSwitchApmSetGpuMhz(int mhz);
 void RexSwitchApmCpuWatch(void);
 void RexSwitchApmCpuRestore(void);
-
-/* 2026-11-11: the game's shared clkrst sessions (0 = CPU, 1 = GPU, 2 = EMC; opened on first use, kept for the run).
- * Return 1 on success. Everything that reads or sets a clock goes through these (pcv has little session memory). */
+/* The option's clkrst sessions (0 = CPU, 1 = GPU, 2 = EMC). Return 1 on success. */
 int RexSwitchClockRead(int which, unsigned int* hz);
 int RexSwitchClockSet(int which, unsigned int hz);
 

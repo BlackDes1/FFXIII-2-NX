@@ -12,20 +12,21 @@
 # (BANJO_CENTROID, on unless 0). -NoCentroid translates with BANJO_CENTROID=0 (rc9's shaders) into its own folders
 # (out/deko3d_shaders_nocentroid, app/out/renut_switch_nocentroid: a GLSL package the runtime loads from the SD,
 # /switch/katamari_nx/deko3d_glsl.bin), step 3 left out (the NRO's own shader cache stays the default set's).
-# ffxiii2-nx (2026-11-05, the complete shader set; renut-nx-webinstaller dumps every container of the game files the
-# same way): -Scan <folder> adds tools/ffxiii2_scan_shaders.py's scan_*.bin (every container in the alba_data
-# archives) to the dump, Switch-only: both are copied to out\deko3d_input (the dump's zero-byte scan_* placeholders
-# left out), XenosRecomp translates that folder, and step 3 makes the Switch table from this translation
-# (renut_switch_shader_cache.py --cpp out\deko3d_shaders\shader_cache_deko3d.cpp --all: every shader, no DXIL or
-# SPIR-V) instead of the PC build's, whose table stays the dump's alone.
-param([switch]$NoCentroid, [string]$Scan = '')
+# pgr3-nx (2026-12-01): -Original writes the shaders as translated without tools/pgr3_no_fallthrough.py into
+# out/deko3d_shaders_original and packages nothing (the blown-up GLSL, for testing uam on it: docs/pgr3-notes.md).
+# Port 918 (evil_within-nx dbd9f88a): -PcBuild <folder> = the PC build folder whose translator and shader cache tool are used (default
+# app\out\pc, as before); a build made elsewhere (another drive, a build server's copy) is given here. $py: $env:PY, else
+# C:\Python314 when it is there, else python from the path.
+param([switch]$NoCentroid, [switch]$Original, [switch]$NoUam, [string]$PcBuild = "", [string]$Scan = "")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$py = if ($env:FFX_PYTHON) { $env:FFX_PYTHON } else { "C:\Python314\python.exe" }  # GitHub package: FFX_PYTHON
-$exe = Join-Path $root "app\out\pc\xenos_recomp\build\XenosRecomp\XenosRecomp.exe"
+# mua-nx (2026-12-04): PY in the environment picks the Python (this PC has no 3.14; 3.11 has xxhash and zstandard).
+$py = if ($env:PY) { $env:PY } elseif (Test-Path "C:\Python314\python.exe") { "C:\Python314\python.exe" } else { "python" }
+$pcDir = if ($PcBuild) { $PcBuild } else { Join-Path $root "app\out\pc" }  # port 918
+$exe = Join-Path $pcDir "xenos_recomp\build\XenosRecomp\XenosRecomp.exe"
 $common = Join-Path $root "app\thirdparty\reblue-XenosRecomp\XenosRecomp\shader_common.h"
 $dump = Join-Path $root "out\renut_shader_dump"
-$work = Join-Path $root $(if ($NoCentroid) { "out\deko3d_shaders_nocentroid" } else { "out\deko3d_shaders" })
+$work = Join-Path $root $(if ($Original) { "out\deko3d_shaders_original" } elseif ($NoCentroid) { "out\deko3d_shaders_nocentroid" } else { "out\deko3d_shaders" })
 $pkg = $(if ($NoCentroid) { "app\out\renut_switch_nocentroid" } else { "app\out\renut_switch" })
 if ($NoCentroid) { $env:BANJO_CENTROID = "0" } else { Remove-Item Env:\BANJO_CENTROID -ErrorAction SilentlyContinue }
 if ($Scan) {
@@ -37,18 +38,32 @@ if ($Scan) {
     Get-ChildItem (Resolve-Path $Scan).Path -File -Filter 'scan_*.bin' | Where-Object { $_.Length -gt 0 } | ForEach-Object { Copy-Item -Force $_.FullName $inDir; $nScan++ }
     "switch_shaders -Scan: $nDump dump files + $nScan scan files -> $inDir"
     $dump = $inDir
-    $env:BANJO_ALLOW_SHADER_FAILURES = "1"   # XenosRecomp: a shader DXC refuses is left out (listed), not fatal
+    $env:BANJO_ALLOW_SHADER_FAILURES = "1"
 }
 $early = Join-Path $work "early_alpha_hlsl"
 $spirv = Join-Path $work "spirv"
 foreach ($d in @($early, $spirv)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force $d | Out-Null }
 if (-not (Test-Path $exe)) { throw "no ${exe}: build the PC app with Renut first" }
+# renut-ultimate (port 69, 2026-11-10, blur-nx): "Continue" from here. XenosRecomp writes informational lines to stderr
+# ("fetch lod ..."), which Windows PowerShell makes errors when the output is captured, and "Stop" ended the script at
+# the first one (Blur). Every native call below checks $LASTEXITCODE; the folders above were made under "Stop".
+$ErrorActionPreference = "Continue"
 $env:BANJO_HLSL_DUMP_ONLY = "1"
 & $exe $dump (Join-Path $work "early_alpha_pass1.cpp") $common $early
 if ($LASTEXITCODE -ne 0) { throw "XenosRecomp (early-alpha dump) failed" }
 Remove-Item Env:\BANJO_HLSL_DUMP_ONLY
 & $py (Join-Path $root "tools\renut_early_alpha.py") $early
 if ($LASTEXITCODE -ne 0) { throw "renut_early_alpha.py failed" }
+# pgr3-nx (2026-12-01, the user: "fix this shader compiler issue please"): the pixel shader 807A8326331013D0 (never seen
+# drawn) is one loop of a switch whose cases fall through into each other; SPIRV-Cross copied each case's whole tail into
+# it (51,000 lines of GLSL) and uam ran 29 minutes without finishing. tools/pgr3_no_fallthrough.py ends each case of
+# that switch with a jump to the next case's label (`pc = N; continue;`, the same order of work): 3,608 lines, 2 s.
+# The same for the 33 pixel shaders whose GLSL passed 300 KB the same way (23 of them over 1.2 MB; uam crashed on a
+# run-time variant of one, 96ACDB44E6073A72, in Ryujinx at a Tokyo race's load): tools/pgr3_no_fallthrough_hashes.txt.
+if (-not $Original) {
+    & $py (Join-Path $root "tools\pgr3_no_fallthrough.py") $early --hash-file (Join-Path $root "tools\pgr3_no_fallthrough_hashes.txt")
+    if ($LASTEXITCODE -ne 0) { throw "pgr3_no_fallthrough.py failed" }
+}
 $env:BANJO_HLSL_OVERRIDE = $early
 $env:BANJO_DEKO3D_SPIRV_DIR = $spirv
 & $exe $dump (Join-Path $work "shader_cache_deko3d.cpp") $common
@@ -56,22 +71,25 @@ if ($LASTEXITCODE -ne 0) { throw "XenosRecomp (deko3d SPIR-V) failed" }
 Remove-Item Env:\BANJO_HLSL_OVERRIDE; Remove-Item Env:\BANJO_DEKO3D_SPIRV_DIR
 Push-Location $root
 try {
-    & $py tools\deko3d_shaders.py --spirv $spirv --out $work
+    if ($Original -or $NoUam) {  # pgr3-nx: the GLSL only
+        & $py tools\deko3d_shaders.py --spirv $spirv --out $work --no-uam
+    } else {
+        & $py tools\deko3d_shaders.py --spirv $spirv --out $work
+    }
     if ($LASTEXITCODE -ne 0) { throw "deko3d_shaders.py failed" }
     & $py tools\deko3d_glsl_opt.py --in (Join-Path $work "glsl") --out (Join-Path $work "glsl_opt")
     if ($LASTEXITCODE -ne 0) { throw "deko3d_glsl_opt.py failed" }
+    if ($Original) { return }  # pgr3-nx: nothing packaged
     & $py tools\deko3d_shader_package.py --glsl (Join-Path $work "glsl_opt") --out $pkg
     if ($LASTEXITCODE -ne 0) { throw "deko3d_shader_package.py failed" }
     if ($Scan) {
-        # ffxiii2-nx (2026-11-05): the complete package (24,920 shaders, 80 MB) goes beside the NRO on the SD card
-        # (deko3d_glsl.bin, read on use by banjo_renut_deko3d.cpp); the NRO embeds only the dump's shaders.
         Copy-Item -Force (Join-Path $root "$pkg\deko3d_glsl.bin") (Join-Path $work "deko3d_glsl_full.bin")
         & $py tools\deko3d_shader_package.py --glsl (Join-Path $work "glsl_opt") --out $pkg --only (Join-Path $root "out\renut_shader_dump")
         if ($LASTEXITCODE -ne 0) { throw "deko3d_shader_package.py --only failed" }
         & $py tools\renut_switch_shader_cache.py --cpp (Join-Path $work "shader_cache_deko3d.cpp") --all
         if ($LASTEXITCODE -ne 0) { throw "renut_switch_shader_cache.py --all failed" }
     } elseif (-not $NoCentroid) {
-        & $py tools\renut_switch_shader_cache.py --pc app\out\pc
+        & $py tools\renut_switch_shader_cache.py --pc $pcDir
         if ($LASTEXITCODE -ne 0) { throw "renut_switch_shader_cache.py failed" }
     }
 } finally { Pop-Location; Remove-Item Env:\BANJO_CENTROID -ErrorAction SilentlyContinue }

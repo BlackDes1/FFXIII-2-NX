@@ -4,10 +4,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 
 namespace plume {
+
+// Port 1269 (MPayne3-nx, maafeu, 2026-12-26): a new block's memory zeroed; of one the CPU fills (RenderBufferDesc::cpuFilled)
+// only the first and the last 64 KB, where a shader that reads a little outside its window finds zeros as before (the
+// first 64 KB hold nothing: upload_ring.cpp's kChunkGuard).
+constexpr size_t kCpuFilledZeroed = 64u << 10;
+inline void zeroNewBlock(void *storage, size_t size, bool cpuFilled) {
+    if (!cpuFilled || size <= 2 * kCpuFilledZeroed) {
+        memset(storage, 0, size);
+        return;
+    }
+    memset(storage, 0, kCpuFilledZeroed);
+    memset(static_cast<uint8_t *>(storage) + size - kCpuFilledZeroed, 0, kCpuFilledZeroed);
+}
 
 struct GpuRegionRanges {
     // [low, high): the region, at the heap's top; low is newlib's end (fake_heap_end) while the region is in use.
@@ -16,6 +30,11 @@ struct GpuRegionRanges {
     std::map<uintptr_t, uint64_t> free;
     uint64_t used = 0, peak = 0, grown = 0, givenBack = 0;
     uint32_t growths = 0, givebacks = 0;
+    // sasrt-nx (2026-11-09 night, Deko3DSetRegionBestFit): a block goes to the smallest free range it fits (the highest
+    // of equal ones), the bottom range only when no other fits, at that range's top as before. The first fit from the
+    // top split the big ranges a freed target set left for every small buffer: run mem12 held 200-300 MB free in 40-54
+    // ranges, the largest 28-55 MB, and a 27 MB target found no room.
+    bool bestFit = true;
 
     void insert(uintptr_t at, uint64_t size) {
         auto next = free.lower_bound(at);
@@ -42,12 +61,33 @@ struct GpuRegionRanges {
         if (!size)
             return 0;
         for (int pass = 0; pass < 2; ++pass) {
-            for (auto it = free.rbegin(); it != free.rend(); ++it) {
-                if (it->second < size)
-                    continue;
-                const uintptr_t start = it->first;
-                const uint64_t left = it->second - size;
-                free.erase(std::next(it).base());
+            auto pick = free.end();
+            if (bestFit) {
+                auto bottom = free.end();
+                for (auto it = free.begin(); it != free.end(); ++it) {
+                    if (it->second < size)
+                        continue;
+                    if (it->first == low) {
+                        bottom = it;
+                        continue;
+                    }
+                    if (pick == free.end() || it->second <= pick->second)
+                        pick = it;  // ascending addresses: '<=' keeps the highest of equal sizes
+                }
+                if (pick == free.end())
+                    pick = bottom;
+            } else {
+                for (auto it = free.rbegin(); it != free.rend(); ++it) {
+                    if (it->second >= size) {
+                        pick = std::next(it).base();
+                        break;
+                    }
+                }
+            }
+            if (pick != free.end()) {
+                const uintptr_t start = pick->first;
+                const uint64_t left = pick->second - size;
+                free.erase(pick);
                 if (left)
                     free.emplace(start, left);
                 used += size;
@@ -98,11 +138,68 @@ struct GpuRegionRanges {
         ++givebacks;
     }
 
+    // sasrt-nx (2026-11-09, Deko3DRegionGiveBack): the free range at the bottom back to newlib now, whatever its size
+    // (in whole 'step's), if raise(new low) allows it; the bytes given.
+    template <typename Raise>
+    uint64_t giveBackBottom(uint64_t step, Raise &&raise) {
+        auto it = free.find(low);
+        if (it == free.end())
+            return 0;
+        const uint64_t give = it->second / step * step;
+        if (!give)
+            return 0;
+        const uintptr_t newLow = low + give;
+        if (!raise(newLow))
+            return 0;
+        const uint64_t rest = it->second - give;
+        free.erase(it);
+        if (rest)
+            free.emplace(newLow, rest);
+        low = newLow;
+        givenBack += give;
+        ++givebacks;
+        return give;
+    }
+
+    // sasrt-nx (2026-11-24, after 1.0.1): giveBackBottom with no malloc and no free, for plume_region_give_back_for_sbrk
+    // (called inside newlib's _sbrk_r, in the middle of malloc_extend_top). The bottom range's map node is taken out,
+    // re-keyed and put back (std::map's extract and node insert move no memory), and at least one step stays in it, so
+    // the node is never erased. 0 when the free bottom is a single step or less.
+    template <typename Raise>
+    uint64_t giveBackBottomInPlace(uint64_t step, Raise &&raise) {
+        auto it = free.find(low);
+        if (it == free.end())
+            return 0;
+        uint64_t give = it->second / step * step;
+        if (give == it->second)
+            give -= step;
+        if (!give)
+            return 0;
+        const uintptr_t newLow = low + give;
+        if (!raise(newLow))
+            return 0;
+        auto node = free.extract(it);
+        node.key() = newLow;
+        node.mapped() -= give;
+        free.insert(std::move(node));
+        low = newLow;
+        givenBack += give;
+        ++givebacks;
+        return give;
+    }
+
     uint64_t freeBytes() const {
         uint64_t bytes = 0;
         for (const auto &r : free)
             bytes += r.second;
         return bytes;
+    }
+
+    // sasrt-nx 1.0.1 (2026-11-24, the docked bad_alloc): the free range at the bottom, the part giveBackBottom can
+    // return to newlib (the rest of the free space is only the GPU's: newlib's heap ends at 'low').
+    uint64_t freeBottom() const {
+        auto it = free.find(low);
+        return it == free.end() ? 0 : it->second;
     }
 
     uint64_t largestFree() const {

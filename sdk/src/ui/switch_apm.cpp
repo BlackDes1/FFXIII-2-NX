@@ -58,57 +58,8 @@
 #include <switch.h>
 
 #include <atomic>
-#include <cstdio>
 #include <mutex>
-
-/*
- * FFXIII-2-Native-Switch (2026-11-11): ONE clkrst session per clock (CPU, GPU, EMC) for the whole run, shared by
- * everything in the game that reads or sets a clock: this file's apm checks and CPU pin thread, and switch_perf's
- * "clocks:" line. Before, the game held 4 sessions for the run (3 for the profiler line, 1 for the CPU pin thread)
- * and opened and closed 2 more for every apm check. clkrst sessions are served by pcv, whose session memory is small
- * and shared with every other client (hoc-clk / sys-clk and the clock and status overlays). On 2026-11-11 pcv ran out
- * of it during play (Atmosphere fatal 2011-0102, hipc::ResultOutOfSessionMemory, in pcv; ptm and Bus followed with
- * 2011-0301): now the game takes at most 3, opened on first use and kept (the process end closes them), and a session
- * that cannot be opened is not asked for again.
- */
-namespace {
-std::mutex g_clk_mutex;
-bool g_clk_service_tried = false, g_clk_service = false;
-ClkrstSession g_clk[3]{};
-bool g_clk_tried[3]{}, g_clk_open[3]{};
-constexpr PcvModuleId kClkModules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-
-// With g_clk_mutex held.
-ClkrstSession* ClockSessionLocked(int which) {
-  if (which < 0 || which > 2) return nullptr;
-  if (!g_clk_service_tried) {
-    g_clk_service_tried = true;
-    g_clk_service = R_SUCCEEDED(clkrstInitialize());
-  }
-  if (!g_clk_service) return nullptr;
-  if (!g_clk_tried[which]) {
-    g_clk_tried[which] = true;
-    g_clk_open[which] = R_SUCCEEDED(clkrstOpenSession(&g_clk[which], kClkModules[which], 3));
-  }
-  return g_clk_open[which] ? &g_clk[which] : nullptr;
-}
-}  // namespace
-
-extern "C" int RexSwitchClockRead(int which, unsigned int* hz) {
-  if (hz) *hz = 0;
-  std::lock_guard<std::mutex> lock(g_clk_mutex);
-  ClkrstSession* s = ClockSessionLocked(which);
-  u32 v = 0;
-  const int ok = s && hz && R_SUCCEEDED(clkrstGetClockRate(s, &v)) ? 1 : 0;
-  if (hz) *hz = v;
-  return ok;
-}
-
-extern "C" int RexSwitchClockSet(int which, unsigned int hz) {
-  std::lock_guard<std::mutex> lock(g_clk_mutex);
-  ClkrstSession* s = ClockSessionLocked(which);
-  return s && R_SUCCEEDED(clkrstSetClockRate(s, hz)) ? 1 : 0;
-}
+#include <cstdio>
 
 namespace {
 
@@ -161,14 +112,58 @@ constexpr u64 kPollStepNs = 150000000ULL;
 constexpr int kPollSteps = 10;  // 10 x 150 ms = 1,5 s
 constexpr u32 kMarginHz = 20000000u;  // 20 MHz: 1597.5 and 1331.2 are nowhere near each other
 
+}  // namespace
+
+// FFXIII-2: one clkrst session a clock for the whole run, for every reader here and in switch_perf.cpp. pcv has little
+// session memory and does not get all of it back: with sessions opened and closed at each read it ran out during play
+// (2026-11-11 Atmosphere fatal 2011-0102 in pcv; 2026-12-30, after 12 to 18 minutes: the console's network gone while the
+// game ran on, and the console frozen when the game was closed).
+namespace {
+std::mutex g_clk_mutex;
+bool g_clk_service_tried = false, g_clk_service = false;
+ClkrstSession g_clk[3]{};
+bool g_clk_tried[3]{}, g_clk_open[3]{};
+constexpr PcvModuleId kClkModules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+
+// With g_clk_mutex held.
+ClkrstSession* ClockSessionLocked(int which) {
+  if (which < 0 || which > 2) return nullptr;
+  if (!g_clk_service_tried) {
+    g_clk_service_tried = true;
+    g_clk_service = R_SUCCEEDED(clkrstInitialize());
+  }
+  if (!g_clk_service) return nullptr;
+  if (!g_clk_tried[which]) {
+    g_clk_tried[which] = true;
+    g_clk_open[which] = R_SUCCEEDED(clkrstOpenSession(&g_clk[which], kClkModules[which], 3));
+  }
+  return g_clk_open[which] ? &g_clk[which] : nullptr;
+}
+}  // namespace
+
+extern "C" int RexSwitchClockRead(int which, unsigned int* hz) {
+  if (hz) *hz = 0;
+  std::lock_guard<std::mutex> lock(g_clk_mutex);
+  ClkrstSession* s = ClockSessionLocked(which);
+  u32 v = 0;
+  const int ok = s && hz && R_SUCCEEDED(clkrstGetClockRate(s, &v)) ? 1 : 0;
+  if (hz) *hz = v;
+  return ok;
+}
+
+extern "C" int RexSwitchClockSet(int which, unsigned int hz) {
+  std::lock_guard<std::mutex> lock(g_clk_mutex);
+  ClkrstSession* s = ClockSessionLocked(which);
+  return s && R_SUCCEEDED(clkrstSetClockRate(s, hz)) ? 1 : 0;
+}
+
+namespace {
 /*
- * Real hardware clocks, in Hz. Returns false if clkrst is not available. Through the shared sessions above
- * (2026-11-11: no session is opened and closed per call any more).
+ * Real hardware clocks, in Hz. Returns false if clkrst is not available.
  */
 bool ReadClocks(u32& gpu_hz, u32& emc_hz) {
-  const bool gpu_ok = RexSwitchClockRead(1, &gpu_hz) != 0;
-  const bool emc_ok = RexSwitchClockRead(2, &emc_hz) != 0;
-  return gpu_ok && emc_ok;
+  const bool gpu = RexSwitchClockRead(1, &gpu_hz) != 0;
+  return RexSwitchClockRead(2, &emc_hz) != 0 && gpu;
 }
 
 /*
@@ -261,6 +256,15 @@ extern "C" void RexSwitchApmApply(void) {
                  "checking there is no way to guarantee the memory stays where it is\n");
     return;
   }
+  // Port 262 (from the Cave ports, 2026-11-23): clocks that read 0 (an emulator's stubbed pcv: Ryujinx answers every
+  // GetClockRate with 0) cannot be checked either, and each candidate below would poll them for 1.5 s for nothing. In
+  // Ryujinx those ~30 clkrst sessions (not the 4.5 s: a sleep as long in their place did not) left every SDK overlay
+  // drawn later, the game menu's among them, invisible on screen. Nothing is changed.
+  if (gpu0 == 0 || emc0 == 0) {
+    std::fprintf(stderr, "[apm] the clocks read 0 (GPU %u Hz, memory %u Hz; an emulator?): NOTHING is changed\n",
+                 unsigned(gpu0), unsigned(emc0));
+    return;
+  }
   std::fprintf(stderr, "[apm] starting point: config 0x%08X, GPU %.1f MHz, memory %.1f MHz\n",
                has_original ? config_original : 0u, double(gpu0) / 1e6, double(emc0) / 1e6);
 
@@ -325,8 +329,10 @@ extern "C" void RexSwitchApmApply(void) {
     std::fprintf(stderr,
                  "[apm] this firmware has NO %d MHz configuration that leaves the memory "
                  "at %.1f MHz; going back to the original 0x%08X (GPU %.1f MHz, memory %.1f MHz).\n"
-                 "[apm] IF YOU PREFER THE HIGH GPU CLOCK EVEN IF THE RAM GOES UP TO 1600: set "
-                 "masseffect_switch_ram_1600 = true in masseffect.toml\n",
+                 // blur-nx 1.0.2 (2026-11-26, GitHub issue #9's log): the hint named Mass Effect's own key and toml in
+                 // every port's crash report; the trade is a port's to offer (RexSwitchApmAllowRam1600).
+                 "[apm] the high GPU clock with the RAM at 1600 MHz is a port's choice to allow "
+                 "(RexSwitchApmAllowRam1600; masseffect-nx: masseffect_switch_ram_1600)\n",
                  mhz, double(emc0) / 1e6, config_original, double(gpu2) / 1e6, double(emc2) / 1e6);
   } else {
     std::fprintf(stderr, "[apm] no %d MHz configuration worked and the original could NOT be restored: "
@@ -368,7 +374,6 @@ extern "C" void RexSwitchApmWatch(void) {
                  n);
   }
 }
-
 
 /*
  * FFXIII-2-Native-Switch (2026-11-10, ffns_cpu_mhz, the user's toggle "without sys-clock"): the CPU clock set by the game
@@ -538,8 +543,6 @@ extern "C" void RexSwitchApmRequestGpuMhz(int) {}
 extern "C" void RexSwitchApmAllowRam1600(int) {}
 extern "C" void RexSwitchApmApply(void) {}
 extern "C" void RexSwitchApmWatch(void) {}
-extern "C" int RexSwitchClockRead(int, unsigned int* hz) { if (hz) *hz = 0; return 0; }
-extern "C" int RexSwitchClockSet(int, unsigned int) { return 0; }
 #endif  // REX_PLATFORM_SWITCH
 
 

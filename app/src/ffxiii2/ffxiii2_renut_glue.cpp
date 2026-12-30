@@ -24,11 +24,7 @@
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/guest/callbacks.h"
 
-namespace renut::gpu {
-uint32_t GuestScreenWidth() {
-  return 1280;
-}
-}  // namespace renut::gpu
+// GuestScreenWidth() is defined in renut_engine/gpu/guest/widescreen.cpp in the ultimate base.
 
 namespace zumasrevenge::render {
 uint32_t WantedScaleQuarters() {
@@ -84,7 +80,7 @@ std::atomic<uint32_t> g_ffxiii2_diag[8];
 std::atomic<uint32_t> g_ffxiii2_draw_exit[12];
 // k241 (d3d/hooks/state.cpp): headers checked by ffxiii2_diag_late_headers, colour / depth slots read with other
 // contents than bound, bind-time copies made.
-extern std::atomic<uint32_t> g_ffxiii2_late_header[4];
+std::atomic<uint32_t> g_ffxiii2_late_header[4];
 
 // The swap interrupt. On the console the Swap's ring packet raises the command processor's interrupt with a word,
 // (front buffer physical base & ~0xFFF) | presentation interval << 8, that D3D's sub_82857828 takes: it counts the
@@ -97,6 +93,32 @@ REXCVAR_DEFINE_BOOL(ffxiii2_renut_swap_interrupt, true, "FFXIII2",
 
 REXCVAR_DEFINE_BOOL(ffxiii2_renut_vblank_callbacks, true, "FFXIII2",
                     "Renut only: the vertical blank thread runs the InsertCallback callbacks the renderer has reached");
+
+// From fnxf_xiii-2 (GPL-3.0, fnxf_xiii_2_resmgr_min_budget_us): the game's resource manager loads in the pacer's pre-wait callback
+// (sub_8290D670) and stops once a vertical blank has come (its limiter sub_82251F28). A frame here often runs past its blank,
+// so it stopped after one item a frame and loading crawled.
+REXCVAR_DEFINE_INT32(ffns_loader_min_budget_us, 3000, "FFXIII2",
+                     "The game's resource manager may load for at least this many microseconds a frame, also in a frame whose "
+                     "vertical blank has passed. 0: the game's own rule");
+REX_EXTERN(__imp__sub_8290D670);
+REX_EXTERN(__imp__sub_82251F28);
+namespace {
+std::atomic<int64_t> g_prewait_from_us{0};
+int64_t LoaderNowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+extern "C" REX_FUNC(sub_8290D670) {
+  g_prewait_from_us.store(LoaderNowUs(), std::memory_order_relaxed);
+  __imp__sub_8290D670(ctx, base);
+  g_prewait_from_us.store(0, std::memory_order_relaxed);
+}
+extern "C" REX_FUNC(sub_82251F28) {  // 1: no blank yet, go on
+  __imp__sub_82251F28(ctx, base);
+  const int64_t from = g_prewait_from_us.load(std::memory_order_relaxed);
+  if ((ctx.r3.u32 & 0xFF) == 0 && from && LoaderNowUs() - from < REXCVAR_GET(ffns_loader_min_budget_us))
+    ctx.r3.u64 = 1;
+}
 
 // ffxiii2-nx (2026-11-12, ffns_late_flip): a late frame's flip at once. FF waits every frame for its Swap's flip (the
 // frame event, sub_8290D670, set from the vertical blank through D3D's sub_828576F8 and FF's sub_82887E18 once the

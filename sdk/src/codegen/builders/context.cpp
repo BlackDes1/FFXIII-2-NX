@@ -39,6 +39,18 @@ const RecompilerConfig& BuilderContext::config() const {
   return emitCtx.config;
 }
 
+// renut-ultimate (2026-11-16, port 144; tw2de_nx's): exact_fp, exact_fp_functions, exact_fp_log, fp_origin_log.
+bool BuilderContext::exact_fp() const {
+  const auto& c = config();
+  return c.exactFp || (!c.exactFpFunctions.empty() && c.exactFpFunctions.count(fn.base()) != 0);
+}
+bool BuilderContext::exact_fp_log() const {
+  return config().exactFpLog && !exact_fp();
+}
+bool BuilderContext::fp_origin_log() const {
+  return config().fpOriginLog;
+}
+
 const FunctionGraph& BuilderContext::graph() const {
   return emitCtx.graph;
 }
@@ -97,6 +109,29 @@ bool BuilderContext::keepsNonArgumentsInCtx(const FunctionNode& function) const 
   const auto& name = function.name();
   return config().nonArgumentKeep.count(function.base()) != 0 || name.rfind("__save", 0) == 0 ||
          name.rfind("__rest", 0) == 0;
+}
+
+// Port 1047 (Street12-NX, sims3-nx, 2026-12-26). share_registers says that a function reads registers its caller holds. Two kinds of
+// function do: a piece split off its owner, which works on the owner's frame (the owner's __save* call was not emitted either, so nothing
+// may restore from there), and a whole function, one of the shader compiler's or an SEH funclet, that reads a register before it writes
+// it. The second kind saves and restores the registers it uses, and its helpers' calls were dropped as well: it returned with its own
+// values in ctx, and a caller took them back into its registers (36 calls in Katamari; The Sims 3's shader compiler crashed).
+// Such a function starts with the call of its save helper: there the calls stay, on its own frame, as in the guest's code.
+bool BuilderContext::sharesButSavesItself() const {
+  if (!config().shareRegistersOwnSaves || !fn.sharesRegisters())
+    return false;
+  for (uint32_t at = 0; at < 16 * 4 && at < fn.size(); at += 4) {
+    const uint8_t* p = emitCtx.binary.translate(fn.base() + at);
+    if (!p)
+      return false;
+    const uint32_t word = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+    const uint32_t op = word >> 26;
+    if (op != 16 && op != 18 && op != 19)
+      continue;
+    const auto* target = op == 18 && (word & 1) ? findCallTarget(fn.base() + at) : nullptr;
+    return target && target->isFunction() && target->asFunction()->name().rfind("__save", 0) == 0;
+  }
+  return false;
 }
 
 std::string BuilderContext::r(size_t index) {
@@ -225,6 +260,38 @@ const CallTarget* BuilderContext::findCallTarget(uint32_t site) const {
   return nullptr;
 }
 
+std::string BuilderContext::calleeName(const CallTarget& target) const {
+  if (target.isFunction())
+    return target.asFunction()->name();
+  if (!target.isImport())
+    return {};
+  const auto& importTarget = std::get<CallTarget::ToImport>(target.value);
+  std::string func_name;
+
+  // Try to resolve ordinal to actual function name
+  auto at_pos = importTarget.name.find('@');
+  if (at_pos != std::string::npos && emitCtx.resolver) {
+    auto lib_name = importTarget.name.substr(0, at_pos);
+    auto ordinal_str = importTarget.name.substr(at_pos + 1);
+    uint16_t ordinal = static_cast<uint16_t>(std::stoul(ordinal_str));
+
+    auto* exp = emitCtx.resolver->GetExportByOrdinal(lib_name + ".xex", ordinal);
+    if (!exp)
+      exp = emitCtx.resolver->GetExportByOrdinal(lib_name, ordinal);
+
+    if (exp) {
+      func_name = "__imp__" + std::string(exp->name);
+    }
+  }
+
+  if (func_name.empty()) {
+    func_name = "__imp__" + importTarget.name;
+    std::replace(func_name.begin(), func_name.end(), '@', '_');
+    std::replace(func_name.begin(), func_name.end(), '.', '_');
+  }
+  return func_name;
+}
+
 void BuilderContext::emit_function_call(uint32_t address) {
   const auto& cfg = config();
 
@@ -258,9 +325,10 @@ void BuilderContext::emit_function_call(uint32_t address) {
 
       // Handle save/restore helpers. Gated on the global setting, not this
       // function's localization: a share_registers function still elides them
-      // (it works on its owner's frame). Only a non_volatile_as_local_exclude
-      // function calls them; the helper bodies keep ctx for it.
-      if (cfg.nonVolatileRegistersAsLocalVariables && !keepsNonVolatilesInCtx() &&
+      // (it works on its owner's frame), unless it has a frame of its own (port
+      // 1047, sharesButSavesItself). A non_volatile_as_local_exclude function
+      // calls them too; the helper bodies keep ctx for both.
+      if (cfg.nonVolatileRegistersAsLocalVariables && !keepsNonVolatilesInCtx() && !sharesButSavesItself() &&
           (name.find("__rest") == 0 || name.find("__save") == 0) && !helperCoversKeptRegister(name)) {
         // print nothing - these are handled by local variable tracking
         return;
@@ -301,31 +369,7 @@ void BuilderContext::emit_function_call(uint32_t address) {
     }
 
     if (target->isImport()) {
-      const auto& importTarget = std::get<CallTarget::ToImport>(target->value);
-      std::string func_name;
-
-      // Try to resolve ordinal to actual function name
-      auto at_pos = importTarget.name.find('@');
-      if (at_pos != std::string::npos && emitCtx.resolver) {
-        auto lib_name = importTarget.name.substr(0, at_pos);
-        auto ordinal_str = importTarget.name.substr(at_pos + 1);
-        uint16_t ordinal = static_cast<uint16_t>(std::stoul(ordinal_str));
-
-        auto* exp = emitCtx.resolver->GetExportByOrdinal(lib_name + ".xex", ordinal);
-        if (!exp)
-          exp = emitCtx.resolver->GetExportByOrdinal(lib_name, ordinal);
-
-        if (exp) {
-          func_name = "__imp__" + std::string(exp->name);
-        }
-      }
-
-      if (func_name.empty()) {
-        func_name = "__imp__" + importTarget.name;
-        std::replace(func_name.begin(), func_name.end(), '@', '_');
-        std::replace(func_name.begin(), func_name.end(), '.', '_');
-      }
-
+      const std::string func_name = calleeName(*target);
       emitCtx.reference(func_name);
       println("\t{}(ctx, base);", func_name);
       return;
@@ -435,7 +479,7 @@ void BuilderContext::emit_conditional_branch(bool not_, std::string_view cond) {
 
   // Use classifyTarget for consistent branch classification
   // false = branch instruction (not a call), so own-base means loop back
-  auto kind = graph().classifyTarget(target, base, false);
+  auto kind = graph().classifyTarget(target, base, false, &fn);
 
   switch (kind) {
     case TargetKind::InternalLabel:
@@ -696,24 +740,32 @@ FloatKind ClassifyFloat(const ppc_insn& insn) {
     return FloatKind::kOther;
   }
   switch (insn.opcode->id) {
-    case PPC_INST_VADDFP:
-    case PPC_INST_VADDFP128:
+    // blur-nx (2026-11-11, docs/vector-ideas-2.md VX-01 / VX-03): the conversions and the round to nearest / to zero
+    // need no mode (vector.cpp says why), and vcmpeqfp v, v, v (the NaN test) neither: as their builders.
     case PPC_INST_VCFPSXWS128:
     case PPC_INST_VCFPUXWS128:
     case PPC_INST_VCFSX:
     case PPC_INST_VCFUX:
-    case PPC_INST_VCMPBFP:
-    case PPC_INST_VCMPBFP128:
-    case PPC_INST_VCMPEQFP:
-    case PPC_INST_VCMPEQFP128:
-    case PPC_INST_VCMPGEFP:
-    case PPC_INST_VCMPGEFP128:
-    case PPC_INST_VCMPGTFP:
-    case PPC_INST_VCMPGTFP128:
     case PPC_INST_VCSXWFP128:
     case PPC_INST_VCTSXS:
     case PPC_INST_VCTUXS:
     case PPC_INST_VCUXWFP128:
+    case PPC_INST_VRFIN:
+    case PPC_INST_VRFIN128:
+    case PPC_INST_VRFIZ:
+    case PPC_INST_VRFIZ128:
+      return FloatKind::kOther;
+    case PPC_INST_VCMPEQFP:
+    case PPC_INST_VCMPEQFP128:
+      return insn.operands[1] == insn.operands[2] ? FloatKind::kOther : FloatKind::kVmx;
+    case PPC_INST_VADDFP:
+    case PPC_INST_VADDFP128:
+    case PPC_INST_VCMPBFP:
+    case PPC_INST_VCMPBFP128:
+    case PPC_INST_VCMPGEFP:
+    case PPC_INST_VCMPGEFP128:
+    case PPC_INST_VCMPGTFP:
+    case PPC_INST_VCMPGTFP128:
     case PPC_INST_VEXPTEFP:
     case PPC_INST_VEXPTEFP128:
     case PPC_INST_VLOGEFP:
@@ -735,12 +787,8 @@ FloatKind ClassifyFloat(const ppc_insn& insn) {
     case PPC_INST_VREFP128:
     case PPC_INST_VRFIM:
     case PPC_INST_VRFIM128:
-    case PPC_INST_VRFIN:
-    case PPC_INST_VRFIN128:
     case PPC_INST_VRFIP:
     case PPC_INST_VRFIP128:
-    case PPC_INST_VRFIZ:
-    case PPC_INST_VRFIZ128:
     case PPC_INST_VRSQRTEFP:
     case PPC_INST_VRSQRTEFP128:
     case PPC_INST_VSUBFP:
@@ -1033,6 +1081,17 @@ void BuilderContext::emit_mid_asm_hook() {
     else if (midAsmHook->second.jumpAddress != 0)
       println("\tgoto loc_{:X};", midAsmHook->second.jumpAddress);
   }
+
+  // Port 583 (upstream ReXGlue SDK v0.13.0 43c2983, github.com/rexglue/rexglue-sdk, BSD-3-Clause): the hook may change the
+  // floating-point mode, so the mode the generator tracks is forgotten and the next FP or VMX instruction sets it again.
+  // Before, code after a hook kept the mode from before it. REXGLUE_CODEGEN_MIDASM_KEEP_CSR=1 in the environment: as
+  // before. A project with mid-function hooks runs code generation again (upstream's migration note).
+  static const bool keep_csr = [] {
+    const char *v = std::getenv("REXGLUE_CODEGEN_MIDASM_KEEP_CSR");
+    return v && v[0] == '1';
+  }();
+  if (!keep_csr)
+    csrState = CSRState::Unknown;
 }
 
 //=============================================================================

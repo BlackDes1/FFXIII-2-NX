@@ -35,11 +35,10 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ffns_lds as ld  # noqa: E402  (FFXIII-2-Native-Switch P2a: the fast-entry-aware parser, P1 return forms)
+import leaf_dead_stores as ld  # noqa: E402
 import ro_constants as ro  # noqa: E402
 
-# FFXIII-2-Native-Switch (2026-11-08, P2a): also the args_in_registers fast bodies (the function's real body).
-FUNC = re.compile(r'^(?:DEFINE_REX_FUNC\((\w+)\)|extern "C" \w+ __fast_(\w+)\(PPCContext& __restrict ctx, uint8_t\* base[^)]*\)) \{$')
+FUNC = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 LOADS = {'lfs': 4, 'lfd': 8, 'lwz': 4, 'lhz': 2, 'lha': 2, 'lbz': 1, 'ld': 8, 'lwa': 4}
 KIND_SIZE = {'U8': 1, 'U16': 2, 'U32': 4, 'U64': 8, 'F32': 4}
 LOAD_EXPR = re.compile(r'REX_LOAD_D_(U8|U16|U32|U64|F32)\(([\w.]+)\.u32, (-?\d+)\)')
@@ -184,7 +183,6 @@ def main():
     if not os.path.exists(a.image):
         sys.exit('ERROR (post-codegen patch): ro_constants_cfg: %s not found' % a.image)
     image = open(a.image, 'rb').read()
-    ranges, base = ro.read_only_ranges(image)
     records = ro.import_records(a.xex) if a.xex and os.path.isfile(a.xex) else set()
     files = sorted(f for f in os.listdir(a.gen) if re.match(r'\w+_recomp\.\d+\.cpp$', f))
     pchs = [f for f in os.listdir(a.gen) if f.endswith('_pch.h')]
@@ -192,12 +190,13 @@ def main():
         sys.exit('ERROR (post-codegen patch): ro_constants_cfg: no *_recomp.N.cpp or no single *_pch.h in %s' % a.gen)
     pch_path = os.path.join(a.gen, pchs[0])
     pch = open(pch_path, encoding='utf-8').read()
+    ranges, base = ro.read_only_ranges(image, ro.guest_image.pch_image_base(pch))  # port 1043
     m = re.search(r'#define REX_IMAGE_BASE (0x[0-9A-Fa-f]+)', pch)
     s = re.search(r'#define REX_IMAGE_SIZE (0x[0-9A-Fa-f]+)', pch)
     if not m or not s or int(m.group(1), 16) != base or int(s.group(1), 16) != len(image) or not ranges:
         sys.exit('ERROR (post-codegen patch): ro_constants_cfg: %s is not the image this code was generated from'
                  % a.image)
-    if ro.MARKER not in pch:
+    if ro.MARKER not in pch or ro.MARKER_TINY not in pch:
         sys.exit('ERROR (post-codegen patch): ro_constants_cfg: run tools/ro_constants.py first (RexRoCheck)')
     ld.load_mid_asm_hooks(a.gen)
 
@@ -206,7 +205,7 @@ def main():
             return False
         return any(st <= addr and addr + size <= en for st, en in ranges)
 
-    stats = dict(folded=0, already=0, skipped_functions=0, changed=0)
+    stats = dict(folded=0, already=0, skipped_functions=0, changed=0, tiny=0)
     by_kind = {}
     for f in files:
         path = os.path.join(a.gen, f)
@@ -264,10 +263,11 @@ def main():
                 li, lm = hits[0]
                 kind = lm.group(1)
                 value = int.from_bytes(image[addr - base:addr - base + size], 'big')
-                suffix = 'ull' if kind == 'U64' else 'u'
+                # Port 2000: a float below the smallest normal number stays above nothing in the flush mode (ro.float_word)
+                word = ro.float_word(value, size) if mn in ('lfs', 'lfd') else '0x%X%s' % (value, 'ull' if kind == 'U64' else 'u')
+                stats['tiny'] += 'REX_RO_TINY' in word
                 line = lines[body_start + li]
-                new = '%sREX_RO_CFG_%s(0x%08X, 0x%X%s, %s)%s' % (line[:lm.start()], kind, addr, value, suffix,
-                                                                lm.group(0), line[lm.end():])
+                new = '%sREX_RO_CFG_%s(0x%08X, %s, %s)%s' % (line[:lm.start()], kind, addr, word, lm.group(0), line[lm.end():])
                 lines[body_start + li] = new
                 dirty = True
                 stats['folded'] += 1
@@ -287,6 +287,8 @@ def main():
               ' (check only)' if a.check else '', stats['folded'],
               ', '.join('%s %d' % kv for kv in sorted(by_kind.items(), key=lambda kv: -kv[1])) or 'none',
               stats['already'], stats['skipped_functions'], stats['changed']))
+    if stats['tiny']:
+        print('ro_constants_cfg: %d of them floats below the smallest normal number (port 2000)' % stats['tiny'])
 
 
 if __name__ == '__main__':

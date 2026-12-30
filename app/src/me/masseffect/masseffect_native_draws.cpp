@@ -930,9 +930,8 @@ REXCVAR_DEFINE_INT32(banjo_background_compile_core, 2, "Banjo",
                      "Native renderer: the background compile threads (pipeline prewarm, banjo_gpu_bool_spec's "
                      "background compiles, the shader statistics copies, the shader preload) are pinned to this core, "
                      "so together they never take more than one core from the game (their priority cannot go below "
-                     "the game threads' 0x3B on the console). -1 = not pinned (any core, as before); 3 = the "
-                     "system core when the process has four (ffxiii2-nx 2026-11-07: off the main thread's cores)")
-    .range(-1, 3)
+                     "the game threads' 0x3B on the console). -1 = not pinned (any core, as before)")
+    .range(-1, 2)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_pipeline_cache_max_mb, 128, "Banjo",
                      "Native renderer: the pipeline cache part of cache/masseffect_native_pipelines.bin is loaded only "

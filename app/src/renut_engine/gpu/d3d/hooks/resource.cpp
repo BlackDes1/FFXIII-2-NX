@@ -4,7 +4,7 @@
  *          N&B's D3D (d3d_native.h).
  *
  * Surfaces are the renderer's records, with EDRAM allocated by a port of
- * D3D's allocator (sub_82661C38 / MarkBits). The other resources D3D creates
+ * D3D's allocator (sub_8264A160 / MarkBits). The other resources D3D creates
  * (CreateTexture, CreateVertexBuffer, CreateIndexBuffer, the level surfaces
  * and volumes) get their headers from the records heap and their data from
  * the guest physical heap, where N&B's XMemAlloc would put them (its physical
@@ -24,50 +24,107 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
+// ilomilo-nx (2026-11-25): ilomilo_physical_census
+#include <chrono>
+#include <map>
+#include <memory>  // port 618: std::make_shared
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <fmt/format.h>
+#include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
+#include <rex/runtime.h>
 
 #include <rex/hook.h>
 
+#include "renut_engine/gpu/ab_word.h"  // port 2027
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include <rex/types.h>
 
 #include "renut_engine/gpu/guest/command_buffers.h"
+#include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-26): the Unleashed census
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/header_seq.h"
+#include "renut_engine/gpu/d3d/state_census.h"  // port 1726
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/render_thread.h"
+#include "renut_engine/gpu/backend/queued.h"  // port 618: FlushDeferredVertices (f3_resolve_lock_readback)
+#include "renut_engine/gpu/guest/callbacks.h"  // port 618: RunReadyCallbacks
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/resolved_va_table.h"  // port 618: GuestPixelWord
 #include "renut_engine/gpu/backend/video.h"
-#include <vector>
+#include "renut_engine/gpu/host30_ab.h"  // renut-ultimate (2026-12-18): group A/B targets 695-699
 
 using namespace renut::gpu;
 
-// ffxiii2-nx (k241, ffxiii2_renut_stable_all_surfaces): the bind-time copies made of a header (hooks/state.cpp), handed
-// over when the game destroys that header, so their host targets are released with it.
-namespace renut::gpu::native {
-void TakeSurfaceCopies(u32 origin, std::vector<u32> &out);
-}  // namespace renut::gpu::native
-
-// N&B's XMemFree (0x822399D8), its own allocator (not D3D code): for the
+// N&B's XMemFree (0x822089F0), its own allocator (not D3D code): for the
 // memory of resources N&B's code allocated itself.
-// bejeweled3-nx: Bejeweled 3's XMemFree is sub_825F8670, the XDK default (6 insns, the same as Peggle 2's
-// sub_823189E8: physical -> XPhysicalFree, else the heap); CreateDevice, Release, CDevice_Uninitialize, ... call it
-// at the aligned positions (Peggle 1 sub_82463228: 12 aligned call sites).
-// ffxiii2-nx: FFXIII-2's XMemFree is not found yet (Zuma's Revenge sub_82605D80; the engine overrides the XDK
-// allocator). Until it is, Renut's Destroy does not give the guest memory back (a leak, only with Renut chosen).
-[[maybe_unused]] static void GameXMemFree(u32, u32) {}
-#if 0
-REX_IMPORT(__imp__sub_82605D80, GameXMemFree, void(u32, u32));
-#endif  // zumasrevenge-nx: XMemFree (Bejeweled 3 sub_825F8670)
+// katamari-nx: Beautiful Katamari's XMemFree is sub_824CAB98 (the hardware-device init frees with
+// `lis r4,0xB1800000; li r3,0; bl` to it where N&B's calls sub_822089F0).
+// ffxiii2-nx: XMemFree is not linked in FFXIII-2 (the engine uses its own allocator).
+static void GameXMemFree(u32, u32) {}
 // The kernel's physical memory, as XPhysicalAlloc / XPhysicalFree use it.
 REX_IMPORT(__imp__MmAllocatePhysicalMemoryEx, MmAllocatePhysicalMemoryEx,
            u32(u32, u32, u32, u32, u32, u32));
 REX_IMPORT(__imp__MmFreePhysicalMemory, MmFreePhysicalMemory, void(u32, u32));
 
+// ilomilo-nx (2026-11-25, two players: guest physical memory ran out after two minutes on the menus): the live D3D
+// physical allocations by size and the game's caller (the hooked call's LR), the largest groups logged every 10 s.
+REXCVAR_DEFINE_BOOL(ilomilo_physical_census, false, "Nuts&Bolts/Debug",
+                    "Diagnostic: every 10 s, the D3D physical allocations still live, by size and the game's caller "
+                    "(a leak's caller grows)");
+
 namespace {
+
+namespace census {
+std::mutex g_mutex;
+std::unordered_map<u32, std::pair<u32, u32>> g_live;            // va -> (size, caller)
+std::map<std::pair<u32, u32>, std::pair<int64_t, uint64_t>> g_by;  // (size, caller) -> (live, made)
+int64_t g_next_ms = 0;
+
+void Add(u32 va, u32 size) {
+  // renut-ultimate (port 288's hardening): a call from a host thread (no guest context) is counted with caller 0.
+  const auto *ctx = rex::runtime::current_ppc_context();
+  const u32 caller = ctx ? u32(ctx->lr) : 0u;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  std::lock_guard lock(g_mutex);
+  g_live[va] = {size, caller};
+  auto &group = g_by[{size, caller}];
+  ++group.first;
+  ++group.second;
+  if (now < g_next_ms)
+    return;
+  g_next_ms = now + 10000;
+  std::vector<std::pair<std::pair<u32, u32>, std::pair<int64_t, uint64_t>>> groups(g_by.begin(), g_by.end());
+  std::sort(groups.begin(), groups.end(), [](const auto &a, const auto &b) {
+    return int64_t(a.first.first) * a.second.first > int64_t(b.first.first) * b.second.first;
+  });
+  uint64_t total = 0;
+  for (const auto &[va_, item] : g_live)
+    total += item.first;
+  std::string line;
+  for (size_t i = 0; i < groups.size() && i < 8; ++i)
+    line += fmt::format("{}{} B from {:08X}: {} live ({} made)", i ? "; " : "", groups[i].first.first,
+                        groups[i].first.second, groups[i].second.first, groups[i].second.second);
+  RGPU_INFO("[physical census] {} live, {:.1f} MB: {}", g_live.size(), total / 1048576.0, line);
+}
+
+void Remove(u32 va) {
+  std::lock_guard lock(g_mutex);
+  const auto it = g_live.find(va);
+  if (it == g_live.end())
+    return;
+  --g_by[it->second].first;
+  g_live.erase(it);
+}
+}  // namespace census
 
 constexpr u32 kAllocPhysical = 0xB1800000u;  // XMemFree attributes of resource data
 constexpr u32 kAllocHeader = 0x24800000u;    // ... of resource headers
@@ -88,12 +145,12 @@ u32 AllocHeader(u32 size) {
   const u32 va = REX_KERNEL_MEMORY()->HostToGuestVirtual(host);
   std::lock_guard lock(g_owned_mutex);
   if (g_owned_headers.insert(va).second)
-    records::MarkOwned(va, true);  // rr6-nx (2026-11-08, rr6_records_lockfree; renut-ultimate port 47)
+    records::MarkOwned(va, true);  // rr6-nx (2026-11-08, rr6_records_lockfree)
   return va;
 }
 
 bool OwnsHeader(u32 va) {
-  if (const int fast = records::OwnedFast(va); fast >= 0)  // rr6-nx (2026-11-08, rr6_records_lockfree; port 47)
+  if (const int fast = records::OwnedFast(va); fast >= 0)  // rr6-nx (2026-11-08, rr6_records_lockfree)
     return fast != 0;
   std::lock_guard lock(g_owned_mutex);
   return g_owned_headers.count(va) != 0;
@@ -104,20 +161,18 @@ void FreeHeader(u32 va) {
     std::lock_guard lock(g_owned_mutex);
     if (!g_owned_headers.erase(va))
       return;
-    records::MarkOwned(va, false);  // rr6-nx (2026-11-08, rr6_records_lockfree; port 47)
+    records::MarkOwned(va, false);  // rr6-nx (2026-11-08, rr6_records_lockfree)
   }
   records::FreeRaw(GuestPtr<void>(va));
 }
 
-// Resource data: XMemAlloc's physical path for its attributes (0x82265B90:
+// Resource data: XMemAlloc's physical path for its attributes (0x822346A8:
 // the alignment from bits 24-27, the protection from bits 28-29), then
-// XPhysicalAlloc (0x82716060), which asks the kernel. 0 on failure.
-// bejeweled3-nx: Bejeweled 3's XPhysicalAlloc is sub_822EB7E8 (the shape of Peggle 2's sub_823198D8), which reads
-// [0x82B10380] (`lis r11,-32079; lwz r11,896(r11)`) where Peggle 2's reads 0x82906EB4; XPhysicalAllocEx sub_822EB870
-// reads it too. N&B 0x82F39E34, Peggle 1 0x83029CD8.
-// ffxiii2-nx: not found in FFXIII-2 (its XPhysicalAlloc callers sub_82B65B08 / sub_82B65B90 load no such word next to
-// the call): 0 = never set, large pages kept. Zuma's Revenge 0x829C3C98 is an unrelated word here.
-constexpr u32 kGameNoLargePagesVa = 0;  // zumasrevenge-nx 0x829C3C98 (Bejeweled 3 0x82B10380)
+// XPhysicalAlloc (0x826F1FB8), which asks the kernel. 0 on failure.
+// PORTS (pgr4-nx's note with ports 575-578): kGameNoLargePagesVa and kHiZOwnerVa below are Beautiful Katamari's data
+// addresses. Move them with the game's hooks (pgr4-nx: 0x82C8A81C and 0x82C8B0C4, from its XPhysicalAlloc and its
+// CreateSurface / D3DResource_Destroy); left as they are, the renderer reads and writes words of another game's memory.
+constexpr u32 kGameNoLargePagesVa = 0;  // ffxiii2-nx: unused (see gh_test)
 
 u32 AllocPhysical(u32 size, u32 attributes) {
   static constexpr u32 kAlignment[16] = {4,    4,    4,     8,     16,    32,     64,     128,
@@ -126,24 +181,27 @@ u32 AllocPhysical(u32 size, u32 attributes) {
   if (!size)
     return 0;
   u32 protect = kProtect[(attributes >> 28) & 3];
-  if (const auto *no_large_pages = kGameNoLargePagesVa ? GuestPtr<const be_u32>(kGameNoLargePagesVa) : nullptr;
-      no_large_pages && u32(*no_large_pages))
+  if (const auto *no_large_pages = GuestPtr<const be_u32>(kGameNoLargePagesVa); u32(*no_large_pages))
     protect &= ~0x20000000u;
   const u32 va = MmAllocatePhysicalMemoryEx(0, size, protect, 0, ~0u, kAlignment[(attributes >> 24) & 0xF]);
   if (!va)
     RGPU_ERROR("D3D: {} bytes of physical memory not available", size);
+  else if (REXCVAR_GET(ilomilo_physical_census))
+    census::Add(va, size);
   return va;
 }
 
-// XPhysicalFree (0x827160F0).
+// XPhysicalFree (0x826F2048).
 void FreePhysical(u32 va) {
+  if (va && REXCVAR_GET(ilomilo_physical_census))
+    census::Remove(va);
   if (va)
     MmFreePhysicalMemory(0, va);
 }
 
-// The GPU format table (word_820052F8): per D3D format low 6 bits, bits per
+// The GPU format table (word_82005200): per D3D format low 6 bits, bits per
 // pixel in the low byte, flags in the high one.
-constexpr u32 kFormatTable = 0x821469E8;  // ffxiii2-nx (Zuma's Revenge 0x8205EAA0; see d3d_native_state.cpp)
+constexpr u32 kFormatTable = 0x821469E8;  // ffxiii2-nx (EU TU6; see d3d_native_state.cpp)
 
 u16 FormatTableEntry(u32 format) {
   const auto *table = GuestPtr<const be_u16>(kFormatTable);
@@ -154,12 +212,8 @@ u32 FormatBitsPerPixel(u32 format) {
   return FormatTableEntry(format) & 0xFF;
 }
 
-// The word at 0x82B113E0 (N&B 0x82FA36C8): set while a depth surface owns the HiZ memory.
-// bejeweled3-nx: CreateSurface sub_82302A90, Resource_Destroy sub_822F9B08 and the surface-header helper sub_823026C8
-// use [0x82B113E0] where Peggle 2's use 0x82D7509C (4 aligned accesses). Peggle 1 0x83024404.
-// ffxiii2-nx: 0x82E9446C, read and set by the surface creator sub_8284F2E8 and cleared by Destroy sub_82850340, 0x10 below
-// the memexport switches (Zuma's Revenge: 0x1C below).
-constexpr u32 kHiZOwnerVa = 0x82E9446C;  // ffxiii2-nx (Zuma's Revenge 0x829C4CC0, Bejeweled 3 0x82B113E0)
+// The word at 0x82E108A0: set while a depth surface owns the HiZ memory.
+constexpr u32 kHiZOwnerVa = 0x82E9446C;  // ffxiii2-nx (EU TU6)
 
 u32 LoadU32(u32 va) {
   const auto *p = GuestPtr<const be_u32>(va);
@@ -169,6 +223,65 @@ u32 LoadU32(u32 va) {
 void StoreU32(u32 va, u32 value) {
   if (auto *p = GuestPtr<be_u32>(va))
     *p = value;
+}
+
+// renut-ultimate (2026-12-18, Katamari's draw thread: AddRef + Release 0.164 ms a frame of 2.47 of host code on
+// gameplay, 61 % of AddRef's samples on its first load of the resource's header, a line the game's code between two
+// calls pushed out). renut_refcount_prefetch_ahead (A/B 701): the setters' header sequence (A/B 598) for the game's
+// AddRef and Release calls: a frame repeats the last one's calls, so each call notes its resource and asks for the
+// header line of the one that followed it a frame ago. A hint only (prfm): a wrong guess fetches a line nobody reads.
+// Several threads may call these: the list's words are read and written relaxed (plain loads and stores), and a
+// count lost to a race only makes a guess miss. renut_refcount_relaxed (A/B 703): AddRef's add without the acquire /
+// release order (the 360's InterlockedIncrement, which D3D's AddRef is, carries no barrier; an acq_rel exclusive store
+// waits for every store before it, the setters' among them); Release keeps it (its last one destroys the resource).
+// Both read once a frame onto the sequence's first line (RefSeqFrame, at the Swap). Off: as before.
+REXCVAR_DEFINE_BOOL(renut_refcount_prefetch_ahead, true, "Renut",
+                    "Renut's renderer: D3D's AddRef / Release ask for the header of the resource the next call took a "
+                    "frame ago (a hint). Exact. In-run A/B 701")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_refcount_relaxed, true, "Renut",
+                    "Renut's renderer: D3D's AddRef adds to the guest count without a memory barrier, as the 360's "
+                    "InterlockedIncrement. Exact. In-run A/B 703")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-12-18): 704 Release's subtract without the barriers (the 360's InterlockedDecrement), an acquire
+// fence before the last one destroys the resource; 717 AddRef / Release through the hook's own guest base (a register)
+// instead of GuestPtr's base, a load from a line of its own (checked equal at each frame); 718 the sequence's next two
+// calls' headers asked for, not one (the game's code between two calls is short: one ahead can land late).
+REXCVAR_DEFINE_BOOL(renut_refcount_release_relaxed, true, "Renut",
+                    "Renut's renderer: D3D's Release subtracts from the guest count without a memory barrier, as the "
+                    "360's InterlockedDecrement (an acquire fence before a destroy). Exact. In-run A/B 704")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_refcount_hook_base, true, "Renut",
+                    "Renut's renderer: D3D's AddRef / Release reach the guest count through the hook's guest base. "
+                    "Exact. In-run A/B 717")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_refcount_prefetch_two, true, "Renut",
+                    "Renut's renderer: renut_refcount_prefetch_ahead asks for the next two calls' headers. A hint. "
+                    "In-run A/B 718")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1405 (host code round, 2026-12-27): the list and its steps are header_seq.h's, the setters' own. The hooks' short way (the
+// QuickHooks at the end) stands for all five switches with their defaults. Any switch off: the general way, AddRef and
+// Release below, as before. Port 1643: it asks for that only when the list's step does not find the call: with a switch off
+// the step finds none (HeaderList::Short), and before Renut's first frame the lists are empty.
+struct RefSwitches {
+  bool prefetch = false;         // renut_refcount_prefetch_ahead, less A/B 701's off half
+  bool relaxed = false;          // renut_refcount_relaxed, less A/B 703's off half
+  bool release_relaxed = false;  // A/B 704
+  bool two = false;              // A/B 718
+  uint8_t stay = 1;              // port 1643: 0 in A/B 1141's off half (port 1725's 2 is the setters' alone)
+  bool quick = false;            // the hooks' short way may be taken (asked only where the list has not the call)
+};
+native::HeaderWords g_ref_words;
+constinit native::HeaderList<RefSwitches, true> g_ref_seq(g_ref_words);
+// Port 1726: what the list has of a call (header_seq.h): the header's address, and one more when it is a Release.
+constexpr u32 RefEntry(u32 resource, bool up) { return up ? resource : resource + 1; }
+void RefSeqNote(u32 entry) {
+  if (!g_ref_seq.is.prefetch)
+    return;
+  const auto ahead = g_ref_seq.Note(entry);
+  for (const u32 next : {ahead.next, ahead.next2})
+    if (next && (next ^ entry) > 1)  // (the same resource again: its line is here)
+      __builtin_prefetch(GuestPtr<const u8>(next), 1);  // the common word, the count (port 1643: it will be written), a level's texture
 }
 
 // lwarx/stwcx. add on a guest word; returns the old value.
@@ -187,7 +300,7 @@ u32 AtomicAddGuest(u32 va, u32 delta) {
 }
 
 // ---------------------------------------------------------------------------
-// EDRAM (D3D's Edram allocator: sub_82661C38 and MarkBits 0x82661AF0)
+// EDRAM (D3D's Edram allocator: sub_8264A160 and MarkBits 0x8264A020)
 // ---------------------------------------------------------------------------
 
 // 0x1800 tiles of 5120 bytes, a bit each (most significant first); the word
@@ -308,7 +421,7 @@ struct SurfaceRecord {
   u32 self_va = 0;
 };
 
-// The EDRAM tiles a surface takes (sub_8231A808).
+// The EDRAM tiles a surface takes (sub_822E9C80).
 u32 EdramTileCount(u32 width, u32 height, u32 format, u32 multisample) {
   const u32 f = format & 0x3F;
   u32 w = width, h = height;
@@ -322,7 +435,7 @@ u32 EdramTileCount(u32 width, u32 height, u32 format, u32 multisample) {
 
 // D3D::SetSurfaceHeader(Width, Height, D3DFORMAT, D3DMULTISAMPLE_TYPE,
 //     const D3DSURFACE_PARAMETERS*, D3DSurface*, DWORD *pEdramTiles,
-//     DWORD *pHiZSize) [0x82655A50]
+//     DWORD *pHiZSize) [0x8263E618]
 void SetSurfaceHeader(u32 width, u32 height, u32 format, u32 multisample, u32 parameters_va,
                       be_u32 *s, u32 &edram_tiles, u32 &hiz_size) {
   u32 f = format & 0x3F;
@@ -394,7 +507,7 @@ void SetSurfaceHeader(u32 width, u32 height, u32 format, u32 multisample, u32 pa
 namespace renut::gpu::native {
 
 // D3DSurface *D3DDevice_CreateSurface(UINT Width, UINT Height, D3DFORMAT,
-//     D3DMULTISAMPLE_TYPE, const D3DSURFACE_PARAMETERS *pParameters) [0x82655FE8]
+//     D3DMULTISAMPLE_TYPE, const D3DSURFACE_PARAMETERS *pParameters) [0x8263EB88]
 // Without parameters the surface gets EDRAM (and the first depth surface HiZ).
 u32 CreateSurface(u32 width, u32 height, u32 format, u32 multisample, u32 parameters_va) {
   auto *record = CreateRecord<SurfaceRecord>(RecordKind::Surface);
@@ -435,7 +548,7 @@ namespace {
 // Subresource layout
 // ---------------------------------------------------------------------------
 
-// BlockSizeOfGpuFormat (0x82207B90).
+// BlockSizeOfGpuFormat (0x821D70A8).
 void BlockSize(u32 format, u32 &width, u32 &height) {
   const u32 f = format;
   if (f <= 0x2C) {
@@ -463,7 +576,7 @@ void BlockSize(u32 format, u32 &width, u32 &height) {
   }
 }
 
-// AlignTextureDimensions (0x82207C28).
+// AlignTextureDimensions (0x821D7140).
 u32 AlignTextureDimensions(u32 &width, u32 &height, u32 &depth, u32 bpp, u32 format,
                            u32 dimension, bool tiled) {
   u32 row_blocks = 32;
@@ -488,7 +601,7 @@ u32 CeilLog2(u32 v) {
   return 32 - CountLeadingZeros(v - 1);
 }
 
-// GetMipTailLevelOffsetCoords (0x826555E0): bytes from the tail level to
+// GetMipTailLevelOffsetCoords (0x8263DD48): bytes from the tail level to
 // 'level' within it, and its block coordinates.
 u32 MipTailOffset(u32 level, u32 width, u32 height, u32 depth, u32 row_pitch, u32 slice_pitch,
                   u32 format, u32 &x_blocks, u32 &y_blocks, u32 &z) {
@@ -519,7 +632,7 @@ u32 MipTailOffset(u32 level, u32 width, u32 height, u32 depth, u32 row_pitch, u3
   return ((block_width * bpp * coords[0]) >> 3) + coords[1] * row_pitch + z * slice_pitch;
 }
 
-// What sub_82207680 reports for one level and array slice of a texture.
+// What sub_8263DFA0 reports for one level and array slice of a texture.
 struct Subresource {
   u32 address = 0;      // CPU address of the slice of the level
   u32 row_pitch = 0;    // bytes per row of blocks... of texels for the base
@@ -529,7 +642,7 @@ struct Subresource {
   u32 width = 0, height = 0, depth = 0;
 };
 
-// D3D's subresource layout (sub_82207680), on a texture header.
+// D3D's subresource layout (sub_8263DFA0), on a texture header.
 Subresource SubresourceLayout(u32 texture, u32 slice, u32 level) {
   Subresource out;
   const auto *t = GuestPtr<const be_u32>(texture);
@@ -542,7 +655,7 @@ Subresource SubresourceLayout(u32 texture, u32 slice, u32 level) {
   const u32 dimension = native::Extract(dword5, 9, 2);
   const u32 bpp = FormatBitsPerPixel(dword1);
   const u32 format = dword1 & 0x3F;
-  // GetTextureDimensions (0x82207AF8).
+  // GetTextureDimensions (0x821D7010).
   const u32 add = ((dword3 >> 30) & 2) + 1;
   u32 width, height, depth = 1;
   if (dimension == 0) {
@@ -654,16 +767,30 @@ Subresource SubresourceLayout(u32 texture, u32 slice, u32 level) {
 // Locks
 // ---------------------------------------------------------------------------
 
-// D3D's resource lock (sub_82654968): waits for the GPU to be done with the
+// D3D's resource lock (sub_8263D060): waits for the GPU to be done with the
 // resource (its read fence for a read-only lock), notes the range the CPU
 // writes (BaseFlush / MipFlush, in 128-byte lines) and counts the lock.
 // Returns the address the CPU writes at.
 u32 LockResource(u32 resource, u32 mip_lock, u32 base_address, u32 mip_address, u32 address,
                  u32 size, u32 flags) {
+  if (UnleashedCensusOn())
+    NoteResourceLock(resource, size);  // banjo-nx (2026-10-26)
   auto *r = GuestPtr<be_u32>(resource);
   if (!r)
     return address;
   const u32 common = r[0];
+  // katamari-nx (2026-10-30): does Beautiful Katamari read a texture on the CPU (a resolve result, which Renut does not
+  // write back to guest memory: sasrt-nx's resolve readback)? The first 24 READ-ONLY texture / surface locks (flag
+  // 0x10, a CPU read), to compare with the resolve destinations of the trace (banjo_renut_diag_resolve_trace). The
+  // first version logged every lock: at load time they are all writes (flags 0, the textures' uploads).
+  if (((common & 0xF) == 3 || (common & 0xF) == 4) && (flags & 0x10)) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 24)
+      RGPU_INFO("[katamari] texture lock: resource {:08X} type {} address {:08X} size {} flags {:X}", resource,
+                common & 0xF, address, size, flags);
+  }
+  if ((common & 0xF) == 3 || (common & 0xF) == 4)
+    NoteTextureLockRange(resource, address, size, (flags & 0x10) != 0);  // port 407: a tiled texture it overlaps is hashed whole
   u32 fenced = resource;
   if ((common & 0xF) == 4 && (common & 0x40000000u) && u32(r[6]))
     fenced = r[6];  // a texture level: its texture
@@ -672,7 +799,7 @@ u32 LockResource(u32 resource, u32 mip_lock, u32 base_address, u32 mip_address, 
     native::BlockOnFence(native::GlobalDevice(), fence);
   // Unless the lock is read-only or no-overwrite, D3D would then queue a GPU
   // cache invalidation of the range (into the ring, or for another thread a
-  // range at device +0x2E30); the host has no GPU caches over guest memory.
+  // range at device +0x2E38); the host has no GPU caches over guest memory.
   if ((flags & 0x10) || (common & 0x200000u)) {
     if (!(flags & 1)) {
       u32 base, flush_offset;
@@ -702,32 +829,180 @@ u32 LockResource(u32 resource, u32 mip_lock, u32 base_address, u32 mip_address, 
   return address;
 }
 
-// The lock (sub_82654968) as N&B's code calls it: (resource, 0, blocker type,
-// mip lock, base, mip, address, size, flags, cache flags).
-u32 LockResource_hook(u32 resource, u32 /*unused*/, u32 /*type*/, u32 mip_lock, u32 base_address,
-                      u32 mip_address, u32 address, u32 size, u32 flags, u32 /*cache_flags*/) {
+// The lock (sub_82625A48) as N&B's code calls it: (resource, blocker type,
+// mip lock, base, mip, address, size, flags, cache flags). TU3's build
+// dropped the first release's unused second argument (always 0).
+u32 LockResource_hook(u32 resource, u32 /*type*/, u32 mip_lock, u32 base_address, u32 mip_address,
+                      u32 address, u32 size, u32 flags, u32 /*cache_flags*/) {
   return LockResource(resource, mip_lock, base_address, mip_address, address, size, flags);
 }
 
 // void *D3DVertexBuffer_Lock(D3DVertexBuffer*, UINT OffsetToLock, UINT SizeToLock,
-//     DWORD Flags) [0x82654E80]: the whole buffer.
+//     DWORD Flags) [0x8263D5E8]: the whole buffer.
 u32 D3DVertexBuffer_Lock_hook(u32 buffer, u32 /*offset*/, u32 /*size*/, u32 flags) {
   const u32 base = LoadU32(buffer + 0x18) & ~3u;
   return LockResource(buffer, 0, base, 0, base, LoadU32(buffer + 0x1C) & 0x3FFFFFC, flags);
 }
 
 // void *D3DIndexBuffer_Lock(D3DIndexBuffer*, UINT OffsetToLock, UINT SizeToLock,
-//     DWORD Flags) [0x82654F90]
+//     DWORD Flags) [0x8263D6F8]
 u32 D3DIndexBuffer_Lock_hook(u32 buffer, u32 /*offset*/, u32 /*size*/, u32 flags) {
   const u32 base = LoadU32(buffer + 0x18);
   return LockResource(buffer, 0, base, 0, base, LoadU32(buffer + 0x1C), flags | 2);
 }
 
-// D3D::LockSurface(D3DBaseTexture*, 0, ArrayIndex, Level, Flags, DWORD *pAddress,
-//     DWORD *pRowPitch, DWORD *pSliceBytes, DWORD *pTailOffset) [0x82655838]:
-// the row pitch reported is per row of blocks.
+// Port 618 (f3-nx v1.0.0 / v1.0.1, YottaImoto/F3NX 5c276b60, its resource.cpp; the save thumbnails; f3_resolve_lock_readback,
+// textures.cpp, off): Fallout 3 resolves the frame into its "Screenshot RT" texture and locks the texture's surface
+// (D3DSurface_LockRect) to read the pixels on the CPU: the save's thumbnail. Renut keeps a resolve on the host, so the CPU
+// read what the memory held before (noise). A lock of the base level of a 32-bit 2D texture a resolve has written now
+// reads its texels back into guest memory first (ReadResolvedTextureLocked, after the work queued before the lock), in the
+// texture's layout (tiled or linear) and byte order, as the 360's resolve would have written them. Only the addresses
+// resolves wrote are looked at (MaybeResolvedTextureVa); each resolve is read back once. Hardened: no write outside the
+// level's bytes (GetTextureDataSizes) or past the guest's physical memory; a lock while a command buffer is recorded or the
+// renderer is not up reads nothing back.
+// Port 2023 (juiced2-nx, EN07Z, 2026-12-28; renut_resolve_lock_by_memory): a lock of a resolve's memory through any header of it, of any
+// format: the texels the resolves wrote, in the layout of the header they were resolved through, for the memory is one. Nothing is
+// written when the CPU has written there since the resolve (ReadResolvedMemoryLocked). Once per resolve. False: no resolve of the
+// memory that can be read so. The way below, for a lock of the resolved texture itself, wrote all of it, also the parts no resolve had
+// written, and over what the CPU had put there since: it is left for the larger textures.
+[[gnu::noinline]] bool ReadBackResolvedMemoryForLock(u32 texture) {
+  const auto *header = GuestPtr<const d3d::BaseTexture>(texture);
+  if (!header)
+    return false;
+  const u32 page = TextureFetch::FromHeader(header->Format).BasePage();
+  auto &s = State();
+  const u32 device = native::GlobalDevice();
+  if (!MaybeResolvedMemory(page) || !s.host_ready || s.shutting_down.load(std::memory_order_acquire) ||
+      (device && IsRecordingCommandBuffer(device)))
+    return false;
+  if (device)
+    FlushDeferredVertices(device);
+  RunReadyCallbacks();
+  struct Readback {
+    ResolvedMemory memory;
+    bool done = false;
+  };
+  auto readback = std::make_shared<Readback>();
+  render_thread::Queue([readback, page] { readback->done = ReadResolvedMemoryLocked(page, readback->memory); });
+  render_thread::Drain();
+  ForgetResolvedMemory(page);
+  const ResolvedMemory &m = readback->memory;
+  if (!readback->done && !m.cpu_wrote)
+    return false;
+  ForgetResolvedTextureVa(m.texture_va);
+  ForgetResolvedTextureVa(texture);
+  if (!readback->done)
+    return true;
+  TextureFetch fetch;
+  std::memcpy(fetch.dword, m.fetch, sizeof(m.fetch));
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  u32 base_bytes = 0, mip_bytes = 0;
+  GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+  const u32 physical = (layout.page << 12) + layout.offset;
+  if (layout.in_tail || !layout.pitch_texels || layout.offset >= base_bytes ||
+      uint64_t(physical) + (base_bytes - layout.offset) > 0x20000000ull)
+    return true;
+  const u32 level_bytes = base_bytes - layout.offset;
+  const u32 outside = thumbnail::StoreTexels(GuestPhysicalPtr<u8>(physical), level_bytes, m.words.data(), m.width, m.x1, m.y1, m.x2, m.y2,
+                                             fetch.Endian(), [&, tiled = fetch.Tiled()](u32 x, u32 y) {
+                                               return tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2)
+                                                            : (y * layout.pitch_texels + x) * 4u;
+                                             });
+  rex::memory::MarkStoreCardsAt(REX_KERNEL_MEMORY()->virtual_membase(), 0xA0000000u + physical, level_bytes);  // port 1251
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+    RGPU_INFO("[thumbnail] resolved texture {:08X} read back for a CPU lock of {:08X}, a header of its memory (page {:05X}): "
+              "[{},{},{},{}] of {}x{}, {} pixels outside the level skipped (renut_resolve_lock_by_memory)", m.texture_va, texture, page,
+              m.x1, m.y1, m.x2, m.y2, m.width, m.height, outside);
+  return true;
+}
+void ReadBackResolvedForLock(u32 texture) {
+  if (!ResolveLockReadbackOn())
+    return;
+  const bool own = MaybeResolvedTextureVa(texture) && FormatBitsPerPixel(LoadU32(texture + 0x20)) == 32;
+  if (ReadBackResolvedMemoryForLock(texture) || !own)
+    return;
+  const auto *header = GuestPtr<const d3d::BaseTexture>(texture);
+  if (!header)
+    return;
+  const TextureFetch fetch = TextureFetch::FromHeader(header->Format);
+  if (fetch.Dimension() != TextureDimension::Tex2D)
+    return;
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  if (!width || !height || width > 2048 || height > 2048)
+    return;
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  if (layout.in_tail || !layout.pitch_texels || layout.pitch_texels < width)
+    return;
+  u32 base_bytes = 0, mip_bytes = 0;
+  GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+  const u32 physical = (layout.page << 12) + layout.offset;
+  if (layout.offset >= base_bytes || uint64_t(physical) + (base_bytes - layout.offset) > 0x20000000ull)
+    return;
+  const u32 level_bytes = base_bytes - layout.offset;
+  auto *dest = GuestPhysicalPtr<u8>(physical);
+  auto &s = State();
+  const u32 device = native::GlobalDevice();
+  if (!dest || !s.host_ready || s.shutting_down.load(std::memory_order_acquire) ||
+      (device && IsRecordingCommandBuffer(device)))
+    return;
+  // After the draws and the resolve queued before the lock.
+  if (device)
+    FlushDeferredVertices(device);
+  RunReadyCallbacks();
+  struct Readback {
+    u32 texture = 0, width = 0, height = 0;
+    std::vector<u32> words;
+    bool done = false;
+  };
+  auto readback = std::make_shared<Readback>();
+  readback->texture = texture;
+  readback->width = width;
+  readback->height = height;
+  render_thread::Queue([readback] {  // (port 2023: not when another texture was resolved there later)
+    readback->done = (!ResolveLockByMemoryOn() || LastResolvedThereLocked(readback->texture)) &&
+                     ReadResolvedTextureLocked(readback->texture, readback->width, readback->height, readback->words);
+  });
+  render_thread::Drain();
+  // Once per resolve: its next resolve notes it again (a texture freed and its address reused is not read back for a
+  // resolve of the old one).
+  ForgetResolvedTextureVa(texture);
+  ForgetResolvedMemory(fetch.BasePage());  // port 2023: nor through another header
+  if (!readback->done || readback->words.size() < size_t(readback->width) * readback->height) {
+    static std::atomic<uint32_t> failed{0};
+    if (failed.fetch_add(1, std::memory_order_relaxed) < 8)
+      RGPU_INFO("[thumbnail] resolved texture {:08X} ({}x{}) not read back: no readable host texture for it "
+                "(f3_resolve_lock_readback)", texture, width, height);
+    return;
+  }
+  // The words are the bytes FF RR GG BB: the guest pixel as an 8in32 texture holds it; stored in the texture's own byte
+  // order (resolved_va_table.h GuestPixelWord).
+  const u32 endian = fetch.Endian();
+  const bool tiled = fetch.Tiled();
+  const uint32_t outside = thumbnail::StoreTexels(dest, level_bytes, readback->words.data(), readback->width, 0, 0, readback->width,
+                                                  readback->height, endian, [&](u32 x, u32 y) {
+                                                    return tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2)
+                                                                 : (y * layout.pitch_texels + x) * 4u;
+                                                  });
+  // Port 1251: the pages written, for Renut's own checks of what it made from them. (Written inside the game's own lock, by the
+  // header as the lock found it: not late, so nothing here asks whose memory it is.)
+  rex::memory::MarkStoreCardsAt(REX_KERNEL_MEMORY()->virtual_membase(), 0xA0000000u + physical, level_bytes);
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+    RGPU_INFO("[thumbnail] resolved texture {:08X} read back for a CPU lock: {}x{} ({}, pitch {}, endian {}), first "
+              "pixel {:08X}, {} pixels outside the level skipped (f3_resolve_lock_readback)", texture, readback->width,
+              readback->height, tiled ? "tiled" : "linear", layout.pitch_texels, endian, readback->words[0], outside);
+}
+
+// D3D::LockSurface(D3DBaseTexture*, ArrayIndex, Level, Flags, DWORD *pAddress,
+//     DWORD *pRowPitch, DWORD *pSliceBytes, DWORD *pTailOffset) [0x8263E420]:
+// the row pitch reported is per row of blocks. (The first release had an
+// unused 0 second argument, which TU3's build dropped.)
 void LockSurface(u32 texture, u32 slice, u32 level, u32 flags, u32 &address, u32 &row_pitch,
                  u32 &slice_bytes, u32 &tail_offset) {
+  if (level == 0 && slice == 0)
+    ReadBackResolvedForLock(texture);  // port 618 (f3_resolve_lock_readback, off: nothing)
   const Subresource sub = SubresourceLayout(texture, slice, level);
   const u32 dword1 = LoadU32(texture + 0x20);
   u32 block_width, block_height;
@@ -740,9 +1015,8 @@ void LockSurface(u32 texture, u32 slice, u32 level, u32 flags, u32 &address, u32
             sub.tail_offset;
 }
 
-void D3D_LockSurface_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level, u32 flags,
-                          mapped_u32 address, mapped_u32 row_pitch, mapped_u32 slice_bytes,
-                          mapped_u32 tail_offset) {
+void D3D_LockSurface_hook(u32 texture, u32 slice, u32 level, u32 flags, mapped_u32 address,
+                          mapped_u32 row_pitch, mapped_u32 slice_bytes, mapped_u32 tail_offset) {
   u32 a, p, s, t;
   LockSurface(texture, slice, level, flags, a, p, s, t);
   if (address)
@@ -755,10 +1029,10 @@ void D3D_LockSurface_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level, u32
     *tail_offset = t;
 }
 
-// D3D::Lock2DSurface(D3DBaseTexture*, 0, ArrayIndex, Level, D3DLOCKED_RECT*,
-//     const RECT*, DWORD Flags) [0x82655908]
-void D3D_Lock2DSurface_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
-                            mapped_u32 locked_rect, mapped_u32 rect, u32 flags) {
+// D3D::Lock2DSurface(D3DBaseTexture*, ArrayIndex, Level, D3DLOCKED_RECT*,
+//     const RECT*, DWORD Flags) [0x82626EB0] (TU3: no unused 0 second argument)
+void D3D_Lock2DSurface_hook(u32 texture, u32 slice, u32 level, mapped_u32 locked_rect,
+                            mapped_u32 rect, u32 flags) {
   u32 address, row_pitch, slice_bytes, tail_offset;
   LockSurface(texture, slice, level, flags, address, row_pitch, slice_bytes, tail_offset);
   if (rect) {
@@ -772,7 +1046,7 @@ void D3D_Lock2DSurface_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
 }
 
 // D3D::Lock3DSurface(D3DBaseTexture*, UINT Level, D3DLOCKED_BOX*, const D3DBOX*,
-//     DWORD Flags) [0x826559A0]
+//     DWORD Flags) [0x8263E570]
 void D3D_Lock3DSurface_hook(u32 texture, u32 level, mapped_u32 locked_box, mapped_u32 box,
                             u32 flags) {
   u32 address, row_pitch, slice_bytes, tail_offset;
@@ -788,32 +1062,68 @@ void D3D_Lock3DSurface_hook(u32 texture, u32 level, mapped_u32 locked_box, mappe
   }
 }
 
+// ilomilo-nx (2026-11-24; renut-ultimate port 287): the forms of a later XDK, which keep the first release's unused
+// second argument (docs/xdk-notes.md: there at 11164, 20209 and 21250). Not bound here (Katamari's XDK 2.0.5632 has
+// the base's forms); a port at such an XDK binds these at the three functions' addresses in place of the base's hooks
+// (BANJO_RENUT_HOOK(sub_<address>, LockResource_unused_hook), and the two surface locks), after checking the registers
+// each reads (tools/arg_regs_compare.py). ilomilo's (XDK 2.0.20209): D3D_Lock2DSurface reads r3 and r5-r9 (r4 unused)
+// and calls D3D_LockSurface with (texture, r4, slice r5, level r6, flags r7, the four outputs r8-r10 and +84 on the
+// stack); D3D_LockResource reads r3-r10, one more than the base's form. Lock3DSurface keeps the base's form (it calls
+// LockSurface with 0, 0 for the unused argument and the slice).
+[[maybe_unused]] u32 LockResource_unused_hook(u32 resource, u32 /*unused*/, u32 type, u32 mip_lock, u32 base_address,
+                                              u32 mip_address, u32 address, u32 size, u32 flags, u32 cache_flags) {
+  return LockResource_hook(resource, type, mip_lock, base_address, mip_address, address, size, flags, cache_flags);
+}
+[[maybe_unused]] void D3D_LockSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level, u32 flags,
+                                                  mapped_u32 address, mapped_u32 row_pitch, mapped_u32 slice_bytes,
+                                                  mapped_u32 tail_offset) {
+  D3D_LockSurface_hook(texture, slice, level, flags, address, row_pitch, slice_bytes, tail_offset);
+}
+[[maybe_unused]] void D3D_Lock2DSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
+                                                    mapped_u32 locked_rect, mapped_u32 rect, u32 flags) {
+  D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
+}
+// Port 2051 (brazuca-nx, xsaja, 2026-12-28): at XDK 2.0.21250 the entry points above D3D_Lock2DSurface pass that argument on as well:
+// D3DLineTexture_LockRect (texture r3, unused r4, level r5, locked rect r6, rect r7, flags r8) and D3DSurface_LockRect (surface r3, unused r4,
+// locked rect r5, rect r6, flags r7). With the base's forms the game got its pBits through the wrong pointer: the peer's first start on the
+// Switch crashed on it. Bound as those above; not here.
+void D3DLineTexture_LockRect_hook(u32 texture, u32 level, mapped_u32 locked_rect, mapped_u32 rect, u32 flags);
+void D3DSurface_LockRect_hook(u32 surface, mapped_u32 locked_rect, mapped_u32 rect, u32 flags);
+[[maybe_unused]] void D3DLineTexture_LockRect_unused_hook(u32 texture, u32 /*unused*/, u32 level, mapped_u32 locked_rect,
+                                                          mapped_u32 rect, u32 flags) {
+  D3DLineTexture_LockRect_hook(texture, level, locked_rect, rect, flags);
+}
+[[maybe_unused]] void D3DSurface_LockRect_unused_hook(u32 surface, u32 /*unused*/, mapped_u32 locked_rect, mapped_u32 rect,
+                                                      u32 flags) {
+  D3DSurface_LockRect_hook(surface, locked_rect, rect, flags);
+}
+
 // The lock entry points, which only pick the texture, slice and level.
 void D3DArrayTexture_LockRect_hook(u32 texture, u32 slice, u32 level, mapped_u32 locked_rect,
-                                   mapped_u32 rect, u32 flags) {  // 0x82655DB0
-  D3D_Lock2DSurface_hook(texture, 0, slice, level, locked_rect, rect, flags);
+                                   mapped_u32 rect, u32 flags) {  // 0x8263E958
+  D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
 }
 void D3DLineTexture_LockRect_hook(u32 texture, u32 level, mapped_u32 locked_rect, mapped_u32 rect,
-                                  u32 flags) {  // 0x82655EA8
-  D3D_Lock2DSurface_hook(texture, 0, 0, level, locked_rect, rect, flags);
+                                  u32 flags) {  // 0x8263EA50
+  D3D_Lock2DSurface_hook(texture, 0, level, locked_rect, rect, flags);
 }
 void D3DSurface_LockRect_hook(u32 surface, mapped_u32 locked_rect, mapped_u32 rect,
-                              u32 flags) {  // 0x82656150: a texture level's surface
+                              u32 flags) {  // 0x8263ECF0: a texture level's surface
   const u32 info = LoadU32(surface + 0x1C);
-  D3D_Lock2DSurface_hook(LoadU32(surface + 0x18), 0, native::Extract(info, 22, 6), info >> 28,
+  D3D_Lock2DSurface_hook(LoadU32(surface + 0x18), native::Extract(info, 22, 6), info >> 28,
                          locked_rect, rect, flags);
 }
 void D3DVolume_LockBox_hook(u32 volume, mapped_u32 locked_box, mapped_u32 box,
-                            u32 flags) {  // 0x826561C0
+                            u32 flags) {  // 0x8263ED58
   D3D_Lock3DSurface_hook(LoadU32(volume + 0x18), LoadU32(volume + 0x1C) >> 28, locked_box, box,
                          flags);
 }
 
 // void D3D::UnlockResource(D3DResource *pResource, DWORD BaseAddress,
-//     DWORD MipAddress) [0x82654C28]: the end of every Lock (D3DVertexBuffer_Unlock,
+//     DWORD MipAddress) [0x8263D360]: the end of every Lock (D3DVertexBuffer_Unlock,
 // D3DSurface_UnlockRect, D3DArrayTexture_UnlockRect...), after the CPU has
 // written the data. The last unlock clears the written ranges, which D3D
-// flushes from the CPU cache first. N&B's font cache (sub_82B8F848) writes
+// flushes from the CPU cache first. N&B's font cache (sub_82BEB798) writes
 // each glyph between D3DLineTexture_LockRect and D3DArrayTexture_UnlockRect.
 void D3D_UnlockResource_hook(u32 resource, u32 /*base_address*/, u32 mip_address) {
   const u32 old = AtomicAddGuest(resource, ~0xFFu);  // -0x100
@@ -823,15 +1133,19 @@ void D3D_UnlockResource_hook(u32 resource, u32 /*base_address*/, u32 mip_address
     if (mip_address && LoadU32(resource + 0x18) != 0xFFFF0000u)
       StoreU32(resource + 0x18, 0xFFFF0000u);
   }
-  NoteTextureUnlocked(resource);
+  // Port 459 (2026-11-30; a sweep of the tree for hot-path costs): port 407's lock-range scan only for a texture or a
+  // surface (the types LockResource notes ranges for); every unlock is noted for the textures' check as before.
+  const auto *r = GuestPtr<const be_u32>(resource);
+  const u32 type = r ? u32(r[0]) & 0xF : 0u;
+  NoteTextureUnlocked(resource, type == 3 || type == 4);
 }
 
-// void D3DVertexBuffer_Unlock(D3DVertexBuffer*) [0x82654ED0]
+// void D3DVertexBuffer_Unlock(D3DVertexBuffer*) [0x8263D638]
 void D3DVertexBuffer_Unlock_hook(u32 buffer) {
   D3D_UnlockResource_hook(buffer, LoadU32(buffer + 0x18) & ~3u, 0);
 }
 
-// void D3DSurface_UnlockRect(D3DSurface*) [0x826561E0]
+// void D3DSurface_UnlockRect(D3DSurface*) [0x8263ED78]
 void D3DSurface_UnlockRect_hook(u32 surface) {
   const u32 texture = LoadU32(surface + 0x18);
   D3D_UnlockResource_hook(texture, LoadU32(texture + 0x20) & ~0xFFFu,
@@ -843,7 +1157,7 @@ void D3DSurface_UnlockRect_hook(u32 surface) {
 // ---------------------------------------------------------------------------
 
 // D3D's teardown of a resource (the per-type cases of D3DResource_Destroy
-// 0x822084F0): wait for the GPU to be done with it, free its data, then the
+// 0x821D7A00): wait for the GPU to be done with it, free its data, then the
 // header. The native D3D frees what it allocated; memory N&B's code
 // allocated goes back to N&B's allocator.
 void DestroyGuestResource(u32 resource) {
@@ -899,6 +1213,15 @@ void DestroyGuestResource(u32 resource) {
       free_data(r[0x98 / 4]);
     break;
   default:
+    // Port 1273 (MPayne3-nx, 2026-12-26): types 10 to 12 of a late XDK, which leaked. Renut makes none of them.
+    if (constexpr bool late = d3d::kLateDestroyTypes; late) {
+      if (const d3d::late::DestroyWords words = d3d::late::DestroyWordsOf(common & 0xF, late); words.physical) {
+        wait();
+        free_data(r[words.physical / 4]);
+        if (const u32 header = words.header ? u32(r[words.header / 4]) : 0u; header && !owned)
+          GameXMemFree(header, kAllocHeader);
+      }
+    }
     break;
   }
   if (owned)
@@ -907,8 +1230,10 @@ void DestroyGuestResource(u32 resource) {
     GameXMemFree(resource, kAllocHeader);
 }
 
-// void D3DResource_Destroy(D3DResource *pThis) [0x822084F0]
+// void D3DResource_Destroy(D3DResource *pThis) [0x821D7A00]
 void D3DResource_Destroy_hook(u32 resource) {
+  if (UnleashedCensusOn())
+    ForgetHookResource(resource);  // banjo-nx (2026-10-26)
   RecordKind kind;
   if (!records::Lookup(resource, &kind)) {
     // Resources N&B's D3D created: drop any host object attached to them
@@ -917,15 +1242,12 @@ void D3DResource_Destroy_hook(u32 resource) {
     // before that uses them. The teardown waits for the resource's fence,
     // so the game reuses the memory only once the render thread is past it.
     ReleaseCommandBuffer(resource);
-    std::vector<u32> copies;
-    native::TakeSurfaceCopies(resource, copies);  // ffxiii2-nx (k241)
-    render_thread::Queue([resource, copies = std::move(copies)] {
+    render_thread::Queue([resource] {
       ReleaseHostSurfaceLocked(resource);
-      for (const u32 copy : copies)
-        ReleaseHostSurfaceLocked(copy);
       ReleaseHostTextureLocked(resource);
       ReleaseGuestShaderLocked(resource);
     });
+    ForgetInPlaceShader(resource);  // blur-nx (2026-11-13, #13's fix): after the item above is queued
     DestroyGuestResource(resource);
     return;
   }
@@ -934,8 +1256,16 @@ void D3DResource_Destroy_hook(u32 resource) {
   switch (kind) {
   case RecordKind::VertexShader:
   case RecordKind::PixelShader:
-    if (auto *shader = FindRecord<ShaderRecord>(resource, kind))
+    if (auto *shader = FindRecord<ShaderRecord>(resource, kind)) {
+      // Port 1572 (tabletennis-nx, 2026-12-11; its hand-off of 2026-12-27, reworked): a shader whose destroy is queued already is
+      // not queued again. A run of 740 s crashed destroying one twice on the render thread: the game's effect pass keeps references
+      // of its own in line, and the count reached 0 a second time before the first destroy ran. The mark goes with the record.
+      if (__atomic_exchange_n(&shader->destroy_queued, uint8_t(1), __ATOMIC_ACQ_REL)) [[unlikely]] {
+        RGPU_WARN("Shader record {:#010x} released to 0 again before its destroy ran: destroyed once", resource);
+        break;
+      }
       render_thread::QueueUnlocked([shader] { DestroyShaderRecord(shader); });
+    }
     break;
   case RecordKind::VertexDeclaration:
     if (auto *declaration = FindRecord<VertexDeclarationRecord>(resource, kind))
@@ -949,13 +1279,7 @@ void D3DResource_Destroy_hook(u32 resource) {
         FreeEdram(u32(s[7]) & 0xFFF, u32(s[11]) / 0x1400);
       if (u32(s[8]) & 1)
         StoreU32(kHiZOwnerVa, 0);
-      std::vector<u32> copies;
-      native::TakeSurfaceCopies(resource, copies);  // ffxiii2-nx (k241)
-      render_thread::Queue([resource, copies = std::move(copies)] {
-        ReleaseHostSurfaceLocked(resource);
-        for (const u32 copy : copies)
-          ReleaseHostSurfaceLocked(copy);
-      });
+      render_thread::Queue([resource] { ReleaseHostSurfaceLocked(resource); });
       render_thread::QueueUnlocked([surface] { DestroyRecord(surface); });
     }
     break;
@@ -964,7 +1288,7 @@ void D3DResource_Destroy_hook(u32 resource) {
   }
 }
 
-// D3DSurface *D3DDevice_CreateSurface(...) [0x82655FE8]
+// D3DSurface *D3DDevice_CreateSurface(...) [0x8263EB88]
 u32 D3DDevice_CreateSurface_hook(u32 width, u32 height, u32 format, u32 multisample,
                                  u32 parameters) {
   return native::CreateSurface(width, height, format, multisample, parameters);
@@ -985,23 +1309,47 @@ bool IsTextureLevel(u32 common) {
   return (common & 0xF) == 4 && (common & kCommonTextureLevel);
 }
 
-// ULONG D3DResource_AddRef(D3DResource*) [0x822088B0]: a texture level's first
+// ULONG D3DResource_AddRef(D3DResource*) [0x821D7DB0]: a texture level's first
 // reference is also one on its texture.
-u32 AddRef(u32 resource) {
+u32 AddRef(u32 resource, bool noted = false) {  // noted: in the refcount list already (port 1405)
   if (!GuestPtr<u8>(resource))
     return 0;
-  const u32 count = AtomicAddGuest(resource + 4, 1) + 1;
+  if (!noted)
+    RefSeqNote(RefEntry(resource, true));  // renut-ultimate (A/B 701)
+  u32 count;
+  if (g_ref_seq.is.relaxed) {  // renut-ultimate (A/B 703): no barrier, as the 360's InterlockedIncrement
+    std::atomic_ref<u32> word(*GuestPtr<u32>(resource + 4));
+    u32 raw = word.load(std::memory_order_relaxed);
+    while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) + 1u), std::memory_order_relaxed)) {
+    }
+    count = __builtin_bswap32(raw) + 1u;
+  } else {
+    count = AtomicAddGuest(resource + 4, 1) + 1;
+  }
   if (count == 1 && IsTextureLevel(LoadU32(resource)))
     AddRef(LoadU32(resource + 0x18));
   return count;
 }
 
-// ULONG D3DResource_Release(D3DResource*) [0x82208720]: the last release
+// ULONG D3DResource_Release(D3DResource*) [0x821D7C20]: the last release
 // destroys it, and a texture level's releases its texture.
-u32 Release(u32 resource) {
+u32 Release(u32 resource, bool noted = false) {
   if (!GuestPtr<u8>(resource))
     return 0;
-  const u32 count = AtomicAddGuest(resource + 4, ~0u) - 1;
+  if (!noted)
+    RefSeqNote(RefEntry(resource, false));  // renut-ultimate (A/B 701)
+  u32 count;
+  if (g_ref_seq.is.release_relaxed) {  // renut-ultimate (A/B 704): no barrier, as the 360's InterlockedDecrement
+    std::atomic_ref<u32> word(*GuestPtr<u32>(resource + 4));
+    u32 raw = word.load(std::memory_order_relaxed);
+    while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) - 1u), std::memory_order_relaxed)) {
+    }
+    count = __builtin_bswap32(raw) - 1u;
+    if (!count)
+      std::atomic_thread_fence(std::memory_order_acquire);
+  } else {
+    count = AtomicAddGuest(resource + 4, ~0u) - 1;
+  }
   if (count)
     return count;
   if (IsTextureLevel(LoadU32(resource)))
@@ -1010,7 +1358,7 @@ u32 Release(u32 resource) {
   return 0;
 }
 
-// D3DRESOURCETYPE D3DResource_GetType(D3DResource*) [0x82208110]: textures
+// D3DRESOURCETYPE D3DResource_GetType(D3DResource*) [0x821D7630]: textures
 // by dimension (line 0x14, 2D 3 or array 0x13, volume 0x11, cube 0x12), a
 // volume texture's level 0x10, otherwise the Common type.
 u32 ResourceType(u32 resource) {
@@ -1030,7 +1378,7 @@ u32 ResourceType(u32 resource) {
   return type;
 }
 
-// _GetTextureDimensions (0x82207AF8): from dword 2, by dimension, with the
+// _GetTextureDimensions (0x821D7010): from dword 2, by dimension, with the
 // border's two texels.
 void TextureDimensions(u32 texture, u32 &width, u32 &height, u32 &depth) {
   const u32 size = LoadU32(texture + 0x24);
@@ -1053,7 +1401,7 @@ void TextureDimensions(u32 texture, u32 &width, u32 &height, u32 &depth) {
   }
 }
 
-// _GetGpuTextureDimensions (0x82655540): the same from a fetch constant; a
+// _GetGpuTextureDimensions (0x8263DCA8): the same from a fetch constant; a
 // 2D one's depth is its array size.
 void GpuTextureDimensions(u32 fetch, u32 &width, u32 &height, u32 &depth) {
   const u32 size = LoadU32(fetch + 8);
@@ -1080,7 +1428,7 @@ struct LevelSize {
   u32 width = 0, height = 0, depth = 0, pitch = 0, size = 0;
 };
 
-// sub_82207D48(D3DBaseTexture*, UINT Level, ...): a level's dimensions, its
+// sub_821D7260(D3DBaseTexture*, UINT Level, ...): a level's dimensions, its
 // row pitch and its size, as the descriptions report them.
 LevelSize LevelLayout(u32 texture, u32 level) {
   LevelSize out;
@@ -1151,6 +1499,18 @@ LevelSize LevelLayout(u32 texture, u32 level) {
   return out;
 }
 
+// pgr4-nx, host slice 5, 2026-12-30 (renut_surface_desc_short, A/B 4903): LevelLayout's width and height alone, for a description that asks
+// for nothing else: no format's bits, no alignment, no pitch and no size. 'type' is the texture's ResourceType.
+void LevelWidthHeight(u32 texture, u32 type, u32 level, u32 &width, u32 &height) {
+  u32 depth;
+  TextureDimensions(texture, width, height, depth);
+  if (type == 4 || level == 0)
+    return;
+  const u32 b2 = (LoadU32(texture + 0x28) >> 31) * 2;
+  width = std::max(Shr(width - b2, level), 1u) + b2;
+  height = std::max(Shr(height - b2, level), 1u) + b2;
+}
+
 // The D3DFORMAT a texture header describes (Get2DSurfaceDesc's): the GPU
 // format and its flags from dword 1, the swizzle from dword 3, the sign and
 // endian bits from dword 0.
@@ -1170,13 +1530,25 @@ u32 HeaderFormat(u32 texture) {
   return (f << 6) | (dword1 & 0x3F);
 }
 
-// void Get2DSurfaceDesc(D3DBaseTexture*, UINT Level, D3DSURFACE_DESC*) [0x822081A0]
+// void Get2DSurfaceDesc(D3DBaseTexture*, UINT Level, D3DSURFACE_DESC*) [0x821D76C0]
 void Get2DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
   if (!desc)
     return;
+  if (texture && (native::g_setter_hot.round4 & native::kRound4ShortDesc)) [[likely]] {  // host slice 5
+    const u32 type = ResourceType(texture), format = HeaderFormat(texture);
+    u32 width, height;
+    LevelWidthHeight(texture, type, level, width, height);
+    // ('desc' is the caller's own: it does not lie over the header.)
+    desc[0] = format;
+    desc[1] = d3d::early::TextureTypeOut(type, d3d::kEarlyTextureTypes);
+    desc[2] = desc[3] = desc[4] = desc[5] = 0u;
+    desc[6] = width;
+    desc[7] = height;
+    return;
+  }
   const LevelSize layout = LevelLayout(texture, level);
   desc[0] = HeaderFormat(texture);
-  desc[1] = ResourceType(texture);
+  desc[1] = d3d::early::TextureTypeOut(ResourceType(texture), d3d::kEarlyTextureTypes);  // port 1107
   desc[2] = 0u;  // Usage
   desc[3] = 0u;  // Pool
   desc[5] = 0u;  // MultiSampleQuality
@@ -1185,13 +1557,13 @@ void Get2DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
   desc[4] = 0u;  // MultiSampleType
 }
 
-// void Get3DSurfaceDesc(D3DBaseTexture*, UINT Level, D3DVOLUME_DESC*) [0x82655738]
+// void Get3DSurfaceDesc(D3DBaseTexture*, UINT Level, D3DVOLUME_DESC*) [0x8263DEA0]
 void Get3DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
   if (!desc)
     return;
   const LevelSize layout = LevelLayout(texture, level);
   desc[0] = HeaderFormat(texture);
-  desc[1] = ResourceType(texture);
+  desc[1] = d3d::early::TextureTypeOut(ResourceType(texture), d3d::kEarlyTextureTypes);  // port 1107
   desc[2] = 0u;
   desc[3] = 0u;
   desc[4] = layout.width;
@@ -1199,7 +1571,7 @@ void Get3DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
   desc[6] = layout.depth;
 }
 
-// void D3DSurface_GetDesc(D3DSurface*, D3DSURFACE_DESC*) [0x822082A0]
+// void D3DSurface_GetDesc(D3DSurface*, D3DSURFACE_DESC*) [0x821D77C0]
 void D3DSurface_GetDesc_hook(u32 surface, mapped_u32 desc) {
   if (!desc)
     return;
@@ -1219,7 +1591,7 @@ void D3DSurface_GetDesc_hook(u32 surface, mapped_u32 desc) {
   desc[1] = 4u;  // D3DRTYPE_SURFACE
 }
 
-// void D3DVolume_GetDesc(D3DVolume*, D3DVOLUME_DESC*) [0x82656178]
+// void D3DVolume_GetDesc(D3DVolume*, D3DVOLUME_DESC*) [0x8263ED10]
 void D3DVolume_GetDesc_hook(u32 volume, mapped_u32 desc) {
   if (!desc)
     return;
@@ -1227,12 +1599,12 @@ void D3DVolume_GetDesc_hook(u32 volume, mapped_u32 desc) {
   desc[1] = 0x10u;  // D3DRTYPE_VOLUME
 }
 
-// UINT D3DBaseTexture_GetLevelCount(D3DBaseTexture*) [0x821EF890]
+// UINT D3DBaseTexture_GetLevelCount(D3DBaseTexture*) [0x821BF500]
 u32 D3DBaseTexture_GetLevelCount_hook(u32 texture) {
   return native::Extract(LoadU32(texture + 0x2C), 6, 4) + 1;
 }
 
-// UINT D3DArrayTexture_GetArraySize(D3DArrayTexture*) [0x82655DA0]
+// UINT D3DArrayTexture_GetArraySize(D3DArrayTexture*) [0x8263E960]
 u32 D3DArrayTexture_GetArraySize_hook(u32 texture) {
   return (LoadU32(texture + 0x24) >> 26) + 1;
 }
@@ -1256,29 +1628,29 @@ u32 LevelHeader(u32 texture, u32 size, u32 info) {
   return header;
 }
 
-// D3DSurface *D3DTexture_GetSurfaceLevel(D3DTexture*, UINT Level) [0x82208928]
+// D3DSurface *D3DTexture_GetSurfaceLevel(D3DTexture*, UINT Level) [0x821D7E28]
 u32 D3DTexture_GetSurfaceLevel_hook(u32 texture, u32 level) {
   return LevelHeader(texture, 0x30, level << 28);
 }
 
 // D3DSurface *D3DCubeTexture_GetCubeMapSurface(D3DCubeTexture*, D3DCUBEMAP_FACES,
-//     UINT Level) [0x82655CD0]
+//     UINT Level) [0x8263E8A0]
 u32 D3DCubeTexture_GetCubeMapSurface_hook(u32 texture, u32 face, u32 level) {
   return LevelHeader(texture, 0x30, (level << 28) | ((face & 0x3F) << 22));
 }
 
-// D3DVolume *D3DVolumeTexture_GetVolumeLevel(D3DVolumeTexture*, UINT Level) [0x82655DD8]
+// D3DVolume *D3DVolumeTexture_GetVolumeLevel(D3DVolumeTexture*, UINT Level) [0x8263E980]
 u32 D3DVolumeTexture_GetVolumeLevel_hook(u32 texture, u32 level) {
   return LevelHeader(texture, 0x20, level << 28);
 }
 
-// void D3DArrayTexture_UnlockRect(D3DArrayTexture*, ...) [0x82655D88]
+// void D3DArrayTexture_UnlockRect(D3DArrayTexture*, ...) [0x8263E888]
 void D3DArrayTexture_UnlockRect_hook(u32 texture) {
   D3D_UnlockResource_hook(texture, LoadU32(texture + 0x20) & ~0xFFFu,
                           LoadU32(texture + 0x30) & ~0xFFFu);
 }
 
-// void D3DConstantBuffer_Unlock(D3DConstantBuffer*) [0x822693A0]
+// void D3DConstantBuffer_Unlock(D3DConstantBuffer*) [0x82237D70]
 void D3DConstantBuffer_Unlock_hook(u32 buffer) {
   D3D_UnlockResource_hook(buffer, LoadU32(buffer + 0x18), 0);
 }
@@ -1287,14 +1659,14 @@ void D3DConstantBuffer_Unlock_hook(u32 buffer) {
 // Buffers and textures
 // ---------------------------------------------------------------------------
 
-// The XMemAlloc attributes of buffer data (0x82800000, write-combined, or
+// The XMemAlloc attributes of buffer data (0x827DABE8, write-combined, or
 // cached for D3DUSAGE_CPU_CACHED_MEMORY) and Common's usage bits.
 u32 BufferAttributes(u32 usage) {
   return 0x82800000u | ((usage & 4) ? 0x20000000u : 0x30000000u);
 }
 
 // D3DVertexBuffer *D3DDevice_CreateVertexBuffer(UINT Length, DWORD Usage,
-//     D3DPOOL) [0x82654DB8]
+//     D3DPOOL) [0x8263D520]
 u32 D3DDevice_CreateVertexBuffer_hook(u32 length, u32 usage, u32 /*pool*/) {
   const u32 header = AllocHeader(0x20);
   if (!header)
@@ -1313,16 +1685,18 @@ u32 D3DDevice_CreateVertexBuffer_hook(u32 length, u32 usage, u32 /*pool*/) {
   h[1] = 1u;
   h[5] = 0xFFFF0000u;
   h[7] = (length & 0x03FFFFFCu) | (u32(h[7]) & 0x08000000u) | 0x10000002u;
+  if (UnleashedCensusOn())
+    NoteHookResource(header, 1);  // banjo-nx (2026-10-26)
   return header;
 }
 
 // D3DIndexBuffer *D3DDevice_CreateIndexBuffer(UINT Length, DWORD Usage,
-//     D3DFORMAT, D3DPOOL) [0x82654EE0]
+//     D3DFORMAT, D3DPOOL) [0x8263D648]
 u32 D3DDevice_CreateIndexBuffer_hook(u32 length, u32 usage, u32 format) {
   const u32 header = AllocHeader(0x20);
   if (!header)
     return 0;
-  u32 common = (format << 29) | 0x100002u;
+  u32 common = (d3d::early::IndexFormat(format, d3d::kEarlyIndexFormats) << 29) | 0x100002u;  // port 1107
   if (usage & 4)
     common |= 0x200000u;
   if (usage & 0x200)
@@ -1338,10 +1712,12 @@ u32 D3DDevice_CreateIndexBuffer_hook(u32 length, u32 usage, u32 format) {
   h[1] = 1u;
   h[5] = 0xFFFF0000u;
   h[6] = data;
+  if (UnleashedCensusOn())
+    NoteHookResource(header, 2);  // banjo-nx (2026-10-26)
   return header;
 }
 
-// _GetMaxMipLevels (0x826554B8): the levels down to 1x1x1 of the largest
+// _GetMaxMipLevels (0x8263DC20): the levels down to 1x1x1 of the largest
 // dimension, without the border.
 u32 GetMaxMipLevels(u32 width, u32 height, u32 depth, u32 border) {
   const u32 b2 = border * 2;
@@ -1353,7 +1729,7 @@ u32 GetMaxMipLevels(u32 width, u32 height, u32 depth, u32 border) {
   return 32 - CountLeadingZeros(w > hm ? w : hm);
 }
 
-// _FindTextureSize (0x82287E60): the aligned width of the base level (in
+// _FindTextureSize (0x82255DC0): the aligned width of the base level (in
 // texels), its bytes and the mip levels' bytes. Returns the level count (all
 // of them for 0).
 u32 FindTextureSize(u32 width, u32 height, u32 depth, u32 levels, u32 format, u32 dimension,
@@ -1433,7 +1809,7 @@ u32 FindTextureSize(u32 width, u32 height, u32 depth, u32 levels, u32 format, u3
 
 // D3D::SetTextureHeader(D3DRESOURCETYPE, Width, Height, Depth, Levels, Usage,
 //     D3DFORMAT, MIPPACKINGTYPE, Border, ExpAdjust, Pitch, D3DBaseTexture*,
-//     DWORD *pBaseSize, DWORD *pMipSize) [0x8228E990]: the header and fetch
+//     DWORD *pBaseSize, DWORD *pMipSize) [0x8225C878]: the header and fetch
 // constant of a texture; the sizes of its base and mip data.
 void SetTextureHeader(u32 type, u32 width, u32 height, u32 depth, u32 levels, u32 usage,
                       u32 format, u32 packing, u32 border, u32 exp_adjust, u32 pitch,
@@ -1529,9 +1905,10 @@ void SetTextureHeader(u32 type, u32 width, u32 height, u32 depth, u32 levels, u3
 }
 
 // D3DBaseTexture *D3DDevice_CreateTexture(UINT Width, UINT Height, UINT Depth,
-//     UINT Levels, DWORD Usage, D3DFORMAT, D3DPOOL, D3DRESOURCETYPE) [0x82655EC8]
+//     UINT Levels, DWORD Usage, D3DFORMAT, D3DPOOL, D3DRESOURCETYPE) [0x8263EA68]
 u32 D3DDevice_CreateTexture_hook(u32 width, u32 height, u32 depth, u32 levels, u32 usage,
                                  u32 format, u32 /*pool*/, u32 type) {
+  type = d3d::early::TextureTypeIn(type, d3d::kEarlyTextureTypes);  // port 1107
   const u32 header = AllocHeader(0x34);
   if (!header)
     return 0;
@@ -1557,6 +1934,8 @@ u32 D3DDevice_CreateTexture_hook(u32 width, u32 height, u32 depth, u32 levels, u
   auto *t = GuestPtr<be_u32>(header);
   t[8] = (u32(t[8]) & 0xFFFu) | (base & ~0xFFFu);
   t[12] = (mips & ~0xFFFu) | (u32(t[12]) & 0xFFFu);
+  if (UnleashedCensusOn())
+    NoteHookResource(header, 3);  // banjo-nx (2026-10-26)
   return header;
 }
 
@@ -1565,7 +1944,7 @@ u32 D3DDevice_CreateTexture_hook(u32 width, u32 height, u32 depth, u32 levels, u
 // ---------------------------------------------------------------------------
 
 void GetTextureDimensions_hook(u32 texture, mapped_u32 width, mapped_u32 height,
-                               mapped_u32 depth) {  // 0x82207AF8
+                               mapped_u32 depth) {  // 0x821D7010
   u32 w, h, d;
   TextureDimensions(texture, w, h, d);
   if (width)
@@ -1577,7 +1956,7 @@ void GetTextureDimensions_hook(u32 texture, mapped_u32 width, mapped_u32 height,
 }
 
 void GetGpuTextureDimensions_hook(u32 fetch, mapped_u32 width, mapped_u32 height,
-                                  mapped_u32 depth) {  // 0x82655540
+                                  mapped_u32 depth) {  // 0x8263DCA8
   u32 w, h, d;
   GpuTextureDimensions(fetch, w, h, d);
   if (width)
@@ -1588,7 +1967,7 @@ void GetGpuTextureDimensions_hook(u32 fetch, mapped_u32 width, mapped_u32 height
     *depth = d;
 }
 
-void BlockSizeOfGpuFormat_hook(u32 format, mapped_u32 width, mapped_u32 height) {  // 0x82207B90
+void BlockSizeOfGpuFormat_hook(u32 format, mapped_u32 width, mapped_u32 height) {  // 0x821D70A8
   u32 w, h;
   BlockSize(format, w, h);
   if (width)
@@ -1598,7 +1977,7 @@ void BlockSizeOfGpuFormat_hook(u32 format, mapped_u32 width, mapped_u32 height) 
 }
 
 u32 AlignTextureDimensions_hook(mapped_u32 width, mapped_u32 height, mapped_u32 depth, u32 bpp,
-                                u32 format, u32 dimension, u32 tiled) {  // 0x82207C28
+                                u32 format, u32 dimension, u32 tiled) {  // 0x821D7140
   u32 w = width ? u32(*width) : 0, h = height ? u32(*height) : 0, d = depth ? u32(*depth) : 0;
   const u32 size = AlignTextureDimensions(w, h, d, bpp, format, dimension, tiled != 0);
   if (width)
@@ -1610,7 +1989,7 @@ u32 AlignTextureDimensions_hook(mapped_u32 width, mapped_u32 height, mapped_u32 
   return size;
 }
 
-// (Level, Width, Height, Depth, RowPitch, SlicePitch, Format, *pX, *pY, *pZ) [0x826555E0]
+// (Level, Width, Height, Depth, RowPitch, SlicePitch, Format, *pX, *pY, *pZ) [0x8263DD48]
 u32 GetMipTailLevelOffsetCoords_hook(u32 level, u32 width, u32 height, u32 depth, u32 row_pitch,
                                      u32 slice_pitch, u32 format, mapped_u32 x, mapped_u32 y,
                                      mapped_u32 z) {
@@ -1627,7 +2006,7 @@ u32 GetMipTailLevelOffsetCoords_hook(u32 level, u32 width, u32 height, u32 depth
 }
 
 // (Width, Height, Depth, Levels, Format, Dimension, Tiled, Packed, Border,
-//  unused, Pitch, *pWidth, *pBaseSize, *pMipSize) [0x82287E60]
+//  unused, Pitch, *pWidth, *pBaseSize, *pMipSize) [0x82255DC0]
 u32 FindTextureSize_hook(u32 width, u32 height, u32 depth, u32 levels, u32 format, u32 dimension,
                          u32 tiled, u32 packed, u32 border, u32 /*unused*/, u32 pitch,
                          mapped_u32 out_width, mapped_u32 out_base, mapped_u32 out_mips) {
@@ -1645,8 +2024,11 @@ u32 FindTextureSize_hook(u32 width, u32 height, u32 depth, u32 levels, u32 forma
 
 void SetTextureHeader_hook(u32 type, u32 width, u32 height, u32 depth, u32 levels, u32 usage,
                            u32 format, u32 packing, u32 border, u32 exp_adjust, u32 pitch,
-                           u32 texture, mapped_u32 base_size, mapped_u32 mip_size) {  // 0x8228E990
+                           u32 texture, mapped_u32 base_size, mapped_u32 mip_size) {  // 0x8225C878
+  if (UnleashedCensusOn())
+    NoteHookResource(texture, 4);  // banjo-nx (2026-10-26)
   u32 b = 0, m = 0;
+  type = d3d::early::TextureTypeIn(type, d3d::kEarlyTextureTypes);  // port 1107
   SetTextureHeader(type, width, height, depth, levels, usage, format, packing, border, exp_adjust,
                    pitch, texture, b, m);
   if (base_size)
@@ -1655,11 +2037,11 @@ void SetTextureHeader_hook(u32 type, u32 width, u32 height, u32 depth, u32 level
     *mip_size = m;
 }
 
-u32 GetMaxMipLevels_hook(u32 width, u32 height, u32 depth, u32 border) {  // 0x826554B8
+u32 GetMaxMipLevels_hook(u32 width, u32 height, u32 depth, u32 border) {  // 0x8263DC20
   return GetMaxMipLevels(width, height, depth, border);
 }
 
-// sub_82207680(D3DBaseTexture*, UINT ArraySlice, UINT Level, *pRowPitch,
+// sub_8263DFA0(D3DBaseTexture*, UINT ArraySlice, UINT Level, *pRowPitch,
 //     *pSliceBytes, *pLevelBytes, *pTailOffset, *pWidth, *pHeight, *pDepth,
 //     *pAddress)
 void SubresourceLayout_hook(u32 texture, u32 slice, u32 level, mapped_u32 row_pitch,
@@ -1685,7 +2067,7 @@ void SubresourceLayout_hook(u32 texture, u32 slice, u32 level, mapped_u32 row_pi
     *address = s.address;
 }
 
-// sub_82207D48(D3DBaseTexture*, UINT Level, *pWidth, *pHeight, *pDepth,
+// sub_821D7260(D3DBaseTexture*, UINT Level, *pWidth, *pHeight, *pDepth,
 //     *pPitch, *pSize)
 void LevelLayout_hook(u32 texture, u32 level, mapped_u32 width, mapped_u32 height, mapped_u32 depth,
                       mapped_u32 pitch, mapped_u32 size) {
@@ -1708,8 +2090,104 @@ u32 D3DResource_AddRef_hook(u32 resource) {
 u32 D3DResource_Release_hook(u32 resource) {
   return Release(resource);
 }
+// Port 1405 (host code round, 2026-12-27; renut-ultimate's A/B 717 before it): the usual AddRef and Release, whole in the hook: the
+// header list's step, then the count through the hook's guest base. Never the first reference (a texture level's reaches
+// its texture) or the last one (Release destroys): those go to the general functions, noted already. The same count, the
+// same word, no barrier (A/B 703, 704).
+// What the short way leaves to them (its last call: the hook needs no frame). 'noted': the list has the call already.
+template <bool Up>
+[[gnu::noinline]] void GeneralRefCount(PPCContext &ctx, u32 resource, bool noted) {
+  ctx.r3.u64 = Up ? AddRef(resource, noted) : Release(resource, noted);
+}
+// Port 1643 (speed round, 2026-12-27): 45 instructions -> 27. The header is asked for as one that will be written (prfm pstl1keep):
+// the count is, and a line another core has too (the helpers read ahead of this thread) had to be taken from it at the
+// store, which this thread waits for: 6 of Release's 11 samples stood there. The count's new value is kept from the loop.
+// Port 1724 (speed round, 2026-12-27; A/B 1143): the count comes first and the list after it. An exclusive store is not done ahead:
+// it waits for every load before it, and those were the list's places and its entry, lines the game's code between two calls pushes
+// out of the first cache (34 of 127 samples of both hooks stood at them, run C74_AB). Behind the count they are waited for while
+// the game's code goes on. The same count and the same list; the list is a hint, so nothing asks which of the two was first.
+// SetterHot::count_first says that every switch has its default (RefSwitches::quick), on a line every setter reads; without it
+// the order is the old one, below, which asks for the switches as before.
+#if defined(__SWITCH__)
+// One reference more or less on the resource at 'at' (its count is the second word); false, and nothing done: the first or the last.
+template <bool Up>
+[[gnu::always_inline]] inline bool CountReference(uint8_t *at, u64 *now) {
+  u32 *const word = reinterpret_cast<u32 *>(at) + 1;
+  u32 raw, failed;
+  u64 count;  // (its w register is written: the upper half is 0)
+  if constexpr (Up)
+    asm goto("1: ldxr %w[raw], %[word]\n"
+             "   cbz %w[raw], %l[edge]\n"
+             "   rev %w[count], %w[raw]\n"
+             "   add %w[count], %w[count], #1\n"
+             "   rev %w[raw], %w[count]\n"
+             "   stxr %w[failed], %w[raw], %[word]\n"
+             "   cbnz %w[failed], 1b\n"
+             : [raw] "=&r"(raw), [count] "=&r"(count), [failed] "=&r"(failed), [word] "+Q"(*word)::: edge);
+  else
+    asm goto("1: ldxr %w[raw], %[word]\n"
+             "   rev %w[count], %w[raw]\n"
+             "   subs %w[count], %w[count], #1\n"
+             "   b.eq %l[edge]\n"
+             "   rev %w[raw], %w[count]\n"
+             "   stxr %w[failed], %w[raw], %[word]\n"
+             "   cbnz %w[failed], 1b\n"
+             : [raw] "=&r"(raw), [count] "=&r"(count), [failed] "=&r"(failed), [word] "+Q"(*word):: "cc" : edge);
+  *now = count;
+  return true;
+edge:
+  return false;
+}
+// A call the last frame's list does not have where it stands, counted already: noted, and its place looked for.
+[[gnu::noinline]] void NoteLostReference(u32 entry) {
+  state_census::Add(state_census::kRefLooked);
+  RefSeqNote(entry);
+}
+#endif
+template <bool Up>
+[[gnu::always_inline]] inline bool QuickRefCount(PPCContext &ctx, uint8_t *base) {
+#if defined(__SWITCH__)
+  const u32 resource = ctx.r3.u32;
+  u64 count;
+  u32 ahead;
+  if (native::g_setter_hot.count_first && resource) [[likely]] {
+    if (!CountReference<Up>(base + resource, &count)) [[unlikely]] {
+      GeneralRefCount<Up>(ctx, resource, false);  // (it notes the call)
+      return true;
+    }
+    ctx.r3.u64 = count;
+    state_census::Add(state_census::kRefCalls);
+    auto *list = &g_ref_seq;
+    asm("" : "+r"(list));  // (its address made once)
+    if (!list->Step(RefEntry(resource, Up), &ahead)) [[unlikely]] {
+      NoteLostReference(RefEntry(resource, Up));
+      return true;
+    }
+    __builtin_prefetch(base + ahead, 1);  // the common word, the count, a level's texture (0 at the list's end: no fault, a hint)
+    return true;
+  }
+  auto *list = &g_ref_seq;
+  asm("" : "+r"(list));
+  if (!resource || !list->Step(RefEntry(resource, Up), &ahead)) [[unlikely]] {
+    if (!list->is.quick)
+      return false;  // (a switch off, or not Renut's renderer: the hook asks)
+    GeneralRefCount<Up>(ctx, resource, false);  // it looks for the place in the list
+    return true;
+  }
+  __builtin_prefetch(base + ahead, 1);
+  if (!CountReference<Up>(base + resource, &count)) [[unlikely]] {
+    GeneralRefCount<Up>(ctx, resource, true);
+    return true;
+  }
+  ctx.r3.u64 = count;
+  return true;
+#else
+  (void)ctx, (void)base;
+  return false;
+#endif
+}
 u32 D3DResource_GetType_hook(u32 resource) {
-  return ResourceType(resource);
+  return d3d::early::TextureTypeOut(ResourceType(resource), d3d::kEarlyTextureTypes);  // port 1107
 }
 
 } // namespace
@@ -1720,82 +2198,111 @@ u32 AddRefResource(u32 resource) {
   return AddRef(resource);
 }
 
+// Port 951 (hydro-thunder-nx): the texture the game's own CreateTexture makes, for the device's automatic front buffer.
 u32 CreateTexture(u32 width, u32 height, u32 depth, u32 levels, u32 usage, u32 format, u32 pool, u32 type) {
   return D3DDevice_CreateTexture_hook(width, height, depth, levels, usage, format, pool, type);
 }
 
+// Port 1405 (host code round, 2026-12-27): the switches follow from keys read once, the A/B target and the setter line's bit alone,
+// so they are worked out when one of the last two is another than at the frame before (RefSeqFrame), not at every Swap.
+[[gnu::cold, gnu::noinline]] static void RefreshRefSwitches(int ab, bool list_once) {
+  RefSwitches &w = g_ref_seq.is;
+  static std::atomic<int8_t> prefetch_key_slot{0};  // port 1178
+  const bool prefetch_key =
+      ::rex::LatchedFlag(prefetch_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_prefetch_ahead)); });
+  static std::atomic<int8_t> relaxed_key_slot{0};  // port 1178
+  const bool relaxed_key =
+      ::rex::LatchedFlag(relaxed_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_relaxed)); });
+  w.prefetch = prefetch_key && !banjo::renut_gpu::H30AbOff(ab, 701);
+  w.relaxed = relaxed_key && !banjo::renut_gpu::H30AbOff(ab, 703);
+  static std::atomic<int8_t> release_key_slot{0};  // port 1178
+  const bool release_key =
+      ::rex::LatchedFlag(release_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_release_relaxed)); });
+  static std::atomic<int8_t> base_key_slot{0};  // port 1178
+  const bool base_key = ::rex::LatchedFlag(base_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_hook_base)); });
+  static std::atomic<int8_t> two_key_slot{0};  // port 1178
+  const bool two_key = ::rex::LatchedFlag(two_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_prefetch_two)); });
+  w.release_relaxed = release_key && !banjo::renut_gpu::H30AbOff(ab, 704);
+  w.two = two_key && !banjo::renut_gpu::H30AbOff(ab, 718);
+  w.stay = ab != 1141 ? 1 : 0;  // port 1643
+  const bool hook_base = base_key && !banjo::renut_gpu::H30AbOff(ab, 717);
+  // Port 1405: the short way with everything on (and where one guest base serves every address: not Windows, which has none).
+  w.quick = hook_base && list_once && w.prefetch && w.relaxed && w.release_relaxed && w.two;
+  g_ref_seq.Short(w.quick);
+  native::g_setter_hot.count_first = w.quick && ab != 1143;  // port 1724
+}
+// renut-ultimate (2026-12-18, A/B 701 / 703): the refcount sequence a frame on, and its switches, at the Swap.
+void RefSeqFrame() {
+  static int seen_ab = -1;
+  static bool seen_lines = false;
+  const int ab = banjo::renut_gpu::g_ab_off_plain;
+  const bool list_once = (native::g_setter_hot.round4 & native::kRound4ListLines) != 0;  // (A/B 758)
+  if (ab != seen_ab || list_once != seen_lines) [[unlikely]] {
+    RefreshRefSwitches(ab, list_once);
+    seen_ab = ab;
+    seen_lines = list_once;
+  }
+  g_ref_seq.Frame();
+}
+
 } // namespace renut::gpu::native
 
-BANJO_RENUT_UNHOOKED_HOOK(sub_82310848, D3DDevice_CreateSurface_hook);  // D3DDevice_CreateSurface  // N&B sub_82655FE8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318680, D3DResource_Destroy_hook);  // D3DResource_Destroy  // N&B sub_822084F0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317960, D3D_UnlockResource_hook);  // D3D_UnlockResource  // N&B sub_82654C28  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317D70, D3DVertexBuffer_Unlock_hook);  // D3DVertexBuffer_Unlock  // N&B sub_82654ED0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_826561E0 (D3DSurface_UnlockRect) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82426548, D3DSurface_UnlockRect_hook);  // D3DSurface_UnlockRect  // N&B sub_826561E0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318B18, LockResource_hook);  // D3D_LockResource  // N&B sub_82654968  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318E88, D3DVertexBuffer_Lock_hook);  // D3DVertexBuffer_Lock  // N&B sub_82654E80  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318ED8, D3DIndexBuffer_Lock_hook);  // D3DIndexBuffer_Lock  // N&B sub_82654F90  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82310020, D3D_LockSurface_hook);  // D3D_LockSurface  // N&B sub_82655838  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_823100F8, D3D_Lock2DSurface_hook);  // D3D_Lock2DSurface  // N&B sub_82655908  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_826559A0 (D3D_Lock3DSurface) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82427F40, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface  // N&B sub_826559A0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82655DB0 (D3DArrayTexture_LockRect) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428BF0, D3DArrayTexture_LockRect_hook);  // D3DArrayTexture_LockRect  // N&B sub_82655DB0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_UNHOOKED_HOOK(sub_82310708, D3DLineTexture_LockRect_hook);  // D3DLineTexture_LockRect  // N&B sub_82655EA8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_82656150 (D3DSurface_LockRect) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_824290C0, D3DSurface_LockRect_hook);  // D3DSurface_LockRect  // N&B sub_82656150  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_826561C0 (D3DVolume_LockBox) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82429150, D3DVolume_LockBox_hook);  // D3DVolume_LockBox  // N&B sub_826561C0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82655EA0 (D3D_Lock3DSurface_Thunk) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428CD0, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface_Thunk  // N&B sub_82655EA0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317BC8, D3DResource_AddRef_hook);  // D3DResource_AddRef  // N&B sub_822088B0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318928, D3DResource_Release_hook);  // D3DResource_Release  // N&B sub_82208720  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_823178D0, D3DResource_GetType_hook);  // D3DResource_GetType  // N&B sub_82208110  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_822082A0 (D3DSurface_GetDesc) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82429028, D3DSurface_GetDesc_hook);  // D3DSurface_GetDesc  // N&B sub_822082A0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82656178 (D3DVolume_GetDesc) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82429108, D3DVolume_GetDesc_hook);  // D3DVolume_GetDesc  // N&B sub_82656178  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_HOOK(sub_8284E120, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc  // N&B sub_822081A0
-BANJO_RENUT_UNHOOKED_HOOK(sub_82310700, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc_Thunk  // N&B sub_82655CC8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_82655738 (D3D_Get3DSurfaceDesc) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82427818, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc  // N&B sub_82655738  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82655DD0 (D3D_Get3DSurfaceDesc_Thunk) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428C18, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc_Thunk  // N&B sub_82655DD0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_HOOK(sub_8284DD50, LevelLayout_hook);  // D3D_GetLevelLayout  // N&B sub_82207D48
-BANJO_RENUT_HOOK(sub_8284E220, SubresourceLayout_hook);  // D3D_GetSubresourceLayout  // N&B sub_82207680
-BANJO_RENUT_UNHOOKED_HOOK(sub_823106F0, D3DBaseTexture_GetLevelCount_hook);  // D3DBaseTexture_GetLevelCount  // N&B sub_821EF890  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_82655DA0 (D3DArrayTexture_GetArraySize) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_824264B0, D3DArrayTexture_GetArraySize_hook);  // D3DArrayTexture_GetArraySize  // N&B sub_82655DA0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_HOOK(sub_8284D5B0, D3DArrayTexture_UnlockRect_hook);  // D3DArrayTexture_UnlockRect  // N&B sub_82655D88
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317E30, D3DConstantBuffer_Unlock_hook);  // D3DConstantBuffer_Unlock  // N&B sub_822693A0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#if 0  // bejeweled3-nx: N&B sub_82208928 (D3DTexture_GetSurfaceLevel) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428958, D3DTexture_GetSurfaceLevel_hook);  // D3DTexture_GetSurfaceLevel  // N&B sub_82208928  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82655CD0 (D3DCubeTexture_GetCubeMapSurface) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428A50, D3DCubeTexture_GetCubeMapSurface_hook);  // D3DCubeTexture_GetCubeMapSurface  // N&B sub_82655CD0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_82655DD8 (D3DVolumeTexture_GetVolumeLevel) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_82428C20, D3DVolumeTexture_GetVolumeLevel_hook);  // D3DVolumeTexture_GetVolumeLevel  // N&B sub_82655DD8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317CA8, D3DDevice_CreateVertexBuffer_hook);  // D3DDevice_CreateVertexBuffer  // N&B sub_82654DB8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82317D80, D3DDevice_CreateIndexBuffer_hook);  // D3DDevice_CreateIndexBuffer  // N&B sub_82654EE0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82310728, D3DDevice_CreateTexture_hook);  // D3DDevice_CreateTexture  // N&B sub_82655EC8  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_HOOK(sub_8284EA20, SetTextureHeader_hook);  // D3D_SetTextureHeader  // N&B sub_8228E990  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-BANJO_RENUT_HOOK(sub_8284D878, FindTextureSize_hook);  // D3D_FindTextureSize  // N&B sub_82287E60
-BANJO_RENUT_HOOK(sub_8284D6D0, GetMaxMipLevels_hook);  // D3D_GetMaxMipLevels  // N&B sub_826554B8
-BANJO_RENUT_HOOK(sub_8284D478, GetTextureDimensions_hook);  // D3D_GetTextureDimensions  // N&B sub_82207AF8
-BANJO_RENUT_HOOK(sub_8284D510, GetGpuTextureDimensions_hook);  // D3D_GetGpuTextureDimensions  // N&B sub_82655540
-BANJO_RENUT_HOOK(sub_8284D638, BlockSizeOfGpuFormat_hook);  // D3D_BlockSizeOfGpuFormat  // N&B sub_82207B90
-BANJO_RENUT_HOOK(sub_8284D758, AlignTextureDimensions_hook);  // D3D_AlignTextureDimensions  // N&B sub_82207C28
-BANJO_RENUT_HOOK(sub_8284DBF8, GetMipTailLevelOffsetCoords_hook);  // D3D_GetMipTailLevelOffsetCoords  // N&B sub_826555E0
+// Port 1405: the two hooks' short way.
+namespace banjo::renut_gpu {
+template <>
+struct QuickHook<D3DResource_AddRef_hook> {
+  static constexpr bool kHas = true;
+  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickRefCount<true>(ctx, base); }
+};
+template <>
+struct QuickHook<D3DResource_Release_hook> {
+  static constexpr bool kHas = true;
+  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickRefCount<false>(ctx, base); }
+};
+}  // namespace banjo::renut_gpu
+
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D23F8, D3DDevice_CreateSurface_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_CreateSurface  // katamari-nx: N&B sub_8263EB88, D3DDevice_CreateSurface: InitializePresentationParameters calls it twice for the auto surfaces, as N&B's; sig 0.61/0.41
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB028, D3DResource_Destroy_hook) /* ffxiii2-nx: unhooked */;  // D3DResource_Destroy  // katamari-nx: N&B sub_821D7A00, D3DResource_Destroy: HiZ owner 0x8315E830 (N&B 0x82E108A0), VdGlobalDevice record 0x82000750; sig 0.59/0.33
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB448, D3D_UnlockResource_hook) /* ffxiii2-nx: unhooked */;  // D3D_UnlockResource  // katamari-nx: N&B sub_8263D360, D3D_UnlockResource: sig 0.61/0.26
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB7B0, D3DVertexBuffer_Unlock_hook) /* ffxiii2-nx: unhooked */;  // D3DVertexBuffer_Unlock  // katamari-nx: N&B sub_8263D638, signature 1.00 (next 0.72)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D0700, D3DSurface_UnlockRect_hook) /* ffxiii2-nx: unhooked */;  // D3DSurface_UnlockRect  // katamari-nx: N&B sub_8263ED78, signature 1.00 (next 0.81)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB210, LockResource_hook) /* ffxiii2-nx: unhooked */;  // D3D_LockResource  // katamari-nx: N&B sub_8263D060, D3D_LockResource: VdGlobalDevice record 0x82000750 twice (N&B 0x820007F8); sig 0.65/0.30
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB760, D3DVertexBuffer_Lock_hook) /* ffxiii2-nx: unhooked */;  // D3DVertexBuffer_Lock  // katamari-nx: N&B sub_8263D5E8, signature 0.94 (next 0.60)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB870, D3DIndexBuffer_Lock_hook) /* ffxiii2-nx: unhooked */;  // D3DIndexBuffer_Lock  // katamari-nx: N&B sub_8263D6F8, signature 0.89 (next 0.64)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D1918, D3D_LockSurface_hook) /* ffxiii2-nx: unhooked */;  // D3D_LockSurface  // katamari-nx: N&B sub_8263E420, signature 0.92 (next 0.32)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D19E0, D3D_Lock2DSurface_hook) /* ffxiii2-nx: unhooked */;  // D3D_Lock2DSurface  // katamari-nx: N&B sub_8263E4E0, signature 0.89 (next 0.73)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D1A70, D3D_Lock3DSurface_hook) /* ffxiii2-nx: unhooked */;  // D3D_Lock3DSurface  // katamari-nx: N&B sub_8263E570, signature 0.91 (next 0.73)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263E958, D3DArrayTexture_LockRect_hook);  // D3DArrayTexture_LockRect  // katamari-nx: not hooked (D3DArrayTexture_LockRect: a one-instruction thunk, not identifiable by signature)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2148, D3DLineTexture_LockRect_hook) /* ffxiii2-nx: unhooked */;  // D3DLineTexture_LockRect  // katamari-nx: N&B sub_8263EA50, signature 1.00 (next 0.67)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D25B8, D3DSurface_LockRect_hook) /* ffxiii2-nx: unhooked */;  // D3DSurface_LockRect  // katamari-nx: N&B sub_8263ECF0, signature 1.00 (next 0.86)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2620, D3DVolume_LockBox_hook) /* ffxiii2-nx: unhooked */;  // D3DVolume_LockBox  // katamari-nx: N&B sub_8263ED58, signature 1.00 (next 0.86)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263EA48, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface_Thunk  // katamari-nx: not hooked (D3D_Lock3DSurface_Thunk: as above)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB550, D3DResource_AddRef_hook) /* ffxiii2-nx: unhooked */;  // D3DResource_AddRef  // katamari-nx: N&B sub_821D7DB0, signature 1.00 (next 0.78)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB5C8, D3DResource_Release_hook) /* ffxiii2-nx: unhooked */;  // D3DResource_Release  // katamari-nx: N&B sub_821D7C20, signature 1.00 (next 0.78)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DAF98, D3DResource_GetType_hook) /* ffxiii2-nx: unhooked */;  // D3DResource_GetType  // katamari-nx: N&B sub_821D7630, signature 1.00 (next 0.25)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2520, D3DSurface_GetDesc_hook) /* ffxiii2-nx: unhooked */;  // D3DSurface_GetDesc  // katamari-nx: N&B sub_821D77C0, signature 1.00 (next 0.43)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D25D8, D3DVolume_GetDesc_hook) /* ffxiii2-nx: unhooked */;  // D3DVolume_GetDesc  // katamari-nx: N&B sub_8263ED10, signature 1.00 (next 0.67)
+BANJO_RENUT_HOOK(sub_8284E120, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc  // katamari-nx: N&B sub_821D76C0, D3D_Get2DSurfaceDesc: sig 1.00 (the 3D form takes sub_824D1358 at 1.00)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263E970, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc_Thunk  // katamari-nx: not hooked (D3D_Get2DSurfaceDesc_Thunk: as above)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D1358, Get3DSurfaceDesc) /* ffxiii2-nx: unhooked */;  // D3D_Get3DSurfaceDesc  // katamari-nx: N&B sub_8263DEA0, D3D_Get3DSurfaceDesc: sig 1.00
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263E978, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc_Thunk  // katamari-nx: not hooked (D3D_Get3DSurfaceDesc_Thunk: as above)
+BANJO_RENUT_HOOK(sub_8284DD50, LevelLayout_hook);  // D3D_GetLevelLayout  // katamari-nx: N&B sub_821D7260, signature 0.80 (next 0.43)
+BANJO_RENUT_HOOK(sub_8284E220, SubresourceLayout_hook);  // D3D_GetSubresourceLayout  // katamari-nx: N&B sub_8263DFA0, signature 0.88 (next 0.43)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2080, D3DBaseTexture_GetLevelCount_hook) /* ffxiii2-nx: unhooked */;  // D3DBaseTexture_GetLevelCount  // katamari-nx: N&B sub_821BF500, signature 1.00 (next 0.46)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263E960, D3DArrayTexture_GetArraySize_hook);  // D3DArrayTexture_GetArraySize  // katamari-nx: not hooked (D3DArrayTexture_GetArraySize: no counterpart (sig 0.33))
+BANJO_RENUT_HOOK(sub_8284D5B0, D3DArrayTexture_UnlockRect_hook);  // D3DArrayTexture_UnlockRect  // katamari-nx: N&B sub_8263E888, signature 1.00 (next 0.81)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB8B8, D3DConstantBuffer_Unlock_hook) /* ffxiii2-nx: unhooked */;  // D3DConstantBuffer_Unlock  // katamari-nx: N&B sub_82237D70, signature 1.00 (next 0.72)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2090, D3DTexture_GetSurfaceLevel_hook) /* ffxiii2-nx: unhooked */;  // D3DTexture_GetSurfaceLevel  // katamari-nx: N&B sub_821D7E28, D3DTexture_GetSurfaceLevel: (texture, level, out), frame 176; the three getters read in the image
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2160, D3DCubeTexture_GetCubeMapSurface_hook) /* ffxiii2-nx: unhooked */;  // D3DCubeTexture_GetCubeMapSurface  // katamari-nx: N&B sub_8263E8A0, D3DCubeTexture_GetCubeMapSurface: keeps a third argument (mr r28,r5: the face), frame 192
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2228, D3DVolumeTexture_GetVolumeLevel_hook) /* ffxiii2-nx: unhooked */;  // D3DVolumeTexture_GetVolumeLevel  // katamari-nx: N&B sub_8263E980, D3DVolumeTexture_GetVolumeLevel: sig 0.75/0.65, the third of the three
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB698, D3DDevice_CreateVertexBuffer_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_CreateVertexBuffer  // katamari-nx: N&B sub_8263D520, signature 0.89 (next 0.64)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DB7C0, D3DDevice_CreateIndexBuffer_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_CreateIndexBuffer  // katamari-nx: N&B sub_8263D648, signature 0.88 (next 0.64)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D22D8, D3DDevice_CreateTexture_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_CreateTexture  // katamari-nx: N&B sub_8263EA68, signature 0.89 (next 0.38)
+BANJO_RENUT_HOOK(sub_8284EA20, SetTextureHeader_hook);  // D3D_SetTextureHeader  // katamari-nx: N&B sub_8225C878, signature 0.91 (next 0.25)
+BANJO_RENUT_HOOK(sub_8284D878, FindTextureSize_hook);  // D3D_FindTextureSize  // katamari-nx: N&B sub_82255DC0, signature 0.98 (next 0.45)
+BANJO_RENUT_HOOK(sub_8284D6D0, GetMaxMipLevels_hook);  // D3D_GetMaxMipLevels  // katamari-nx: N&B sub_8263DC20, signature 1.00 (next 0.21)
+BANJO_RENUT_HOOK(sub_8284D478, GetTextureDimensions_hook);  // D3D_GetTextureDimensions  // katamari-nx: N&B sub_821D7010, signature 1.00 (next 0.23)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263DCA8, GetGpuTextureDimensions_hook);  // D3D_GetGpuTextureDimensions  // katamari-nx: not hooked (D3D_GetGpuTextureDimensions: its best match sub_824D0650 is GetTextureDimensions' (1.00))
+BANJO_RENUT_HOOK(sub_8284D638, BlockSizeOfGpuFormat_hook);  // D3D_BlockSizeOfGpuFormat  // katamari-nx: N&B sub_821D70A8, signature 1.00 (next 0.26)
+BANJO_RENUT_HOOK(sub_8284D758, AlignTextureDimensions_hook);  // D3D_AlignTextureDimensions  // katamari-nx: N&B sub_821D7140, signature 1.00 (next 0.29)
+BANJO_RENUT_HOOK(sub_8284DBF8, GetMipTailLevelOffsetCoords_hook);  // D3D_GetMipTailLevelOffsetCoords  // katamari-nx: N&B sub_8263DD48, signature 0.95 (next 0.28)

@@ -18,18 +18,13 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <new>  // port 1639
 #include <unordered_map>
 #include <vector>
-#include <thread>
-#include <chrono>
 
+#include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/hook.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
-#include <rex/system/xthread.h>  // FFNS P6 job census
-#include <map>
-#include <array>
-#include <chrono>
 
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include <rex/types.h>
@@ -37,29 +32,64 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1409: RENUT_QUICK_HOOK
+#include "renut_engine/gpu/d3d/code_ahead.h"  // port 1720
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/only_tile_rule.h"
+#include "renut_engine/gpu/render/tile_rules.h"  // ffxiii2-nx: MoveResolveToTile
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
+#include "renut_engine/gpu/guest/resources.h"  // port 1183: OwnDeclarationNow
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/backend/cold_start.h"  // port 1889
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/surfaces.h"
+#include "renut_engine/gpu/render/textures.h"  // port 618: NoteResolvedTextureVa
 #include "renut_engine/gpu/backend/video.h"
-
+#include "profiler/profiler.h"  // katamari-nx: the frame boundary at Present
+#include "profiler/switch_stall_watch.h"  // port 2182
+#include "renut_engine/gpu/d3d/menu_pause.h"  // port 2182
 #include <atomic>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <string>
-#include <fmt/format.h>
-extern std::atomic<uint32_t> g_ffxiii2_diag[8];  // ffxiii2-nx: counters, ffxiii2_renut_glue.cpp
-extern std::atomic<uint32_t> g_ffxiii2_swap_calls;  // ffxiii2-nx k235: hooks/device.cpp
-
+#include <chrono>
+#include <thread>
 #include <rex/cvar.h>
-REXCVAR_DEFINE_BOOL(ffxiii2_renut_diag_skip_quad_lists, false, "FFXIII2",
-                    "Renut, a test: DrawVertices quad lists are not drawn");
+
+// deadpool-nx (2026-11-17, its checkpoint 8c90b5ca): D3DDevice_DrawIndexedVerticesUP below.
+// Port 441 (Theft4-NX's R3: one inline draw's vertices fit in 1 MiB in GTA IV, whose guest physical memory is short).
+REXCVAR_DEFINE_INT32(renut_vertices_scratch_mb, 4, "Renut",
+                     "The guest scratch Begin*Vertices hands out, per device, in MiB: 1 to 16 (a draw larger than it is "
+                     "refused, as before at 4). A port short of guest physical memory can take 1. 4: as before")
+    .range(1, 16)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(deadpool_up_min_vertex, true, "Banjo/Enhancements",
+                    "deadpool-nx (exact for legal indices): DrawIndexedVerticesUP copies the NumVertices vertices from "
+                    "MinVertexIndex on (the base vertex -MinVertexIndex), not MinVertexIndex + NumVertices from vertex 0, "
+                    "and a draw with no vertex or no index is not queued. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 using namespace renut::gpu;
+
+// ffxiii2-nx (2026-11-04, ported 2026-12-29): tile_rules.h MoveResolveToTile. Without it the second tile's resolve reads
+// the first tile: the left half of the scene in both halves of the battle image.
+REXCVAR_DEFINE_BOOL(ffxiii2_renut_tile_resolves, true, "FFXIII2",
+                    "Renut only: a resolve FF XIII-2 makes per tile reads its own tile of the whole-screen target. Off: the "
+                    "rect as the game gives it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+extern std::atomic<uint32_t> g_ffxiii2_swap_calls;  // hooks/device.cpp
+// BeginTiling's rects until EndTiling returns, on the thread that owns the device.
+static std::vector<ClearRect> g_ffxiii2_tiles;
+
+// Port 2182 (naughty-bear-nx, 2026-12-20): see menu_pause.h and D3DDevice_Present_hook. Off: a row of the menu shows its effect in the running
+// game (menu_apply_at_once), which this would hold back until the menu closes, and a game online cannot wait.
+REXCVAR_DEFINE_BOOL(renut_menu_pauses_game, false, "Renut",
+                    "The game waits between two frames while the port's menu is open (the last picture stays, the menu "
+                    "over it; the game's sounds go on, and what a row changes shows when the menu closes). A game whose "
+                    "own clock runs on takes one long step after it, as after a load. false: the game runs on behind it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace blur {
+extern std::atomic<bool> g_renut_game_menu_open;  // game_menu.cpp
+}
 
 // A float argument also takes the GPR (or stack) slot of its position, which
 // the marshaling does not skip: the u32 after each double in the hooks'
@@ -68,33 +98,67 @@ using namespace renut::gpu;
 namespace {
 
 constexpr u32 kE_OUTOFMEMORY = 0x8007000Eu;
-// D3DVIEWPORT9 {0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0} in N&B's data (unk_820018DC):
+// D3DVIEWPORT9 {0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0} in N&B's data (unk_82001744):
 // the whole surface.
-// bejeweled3-nx: 0x82001284 (SetSurfaceInfo sub_822F3500 `lis r10,-32256; addi r4,r10,4740` where Peggle 2's
-// sub_8261ADB0 has 0x8207A610); its 24 bytes are the same (0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0).
-// ffxiii2-nx: {0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0}, the viewport D3D_SetSurfaceInfo sub_8284C738 and the clears pass.
-constexpr u32 kFullViewport = 0x82146974;  // ffxiii2-nx (Zuma's Revenge 0x8205E9D0, Bejeweled 3 0x82001284, N&B 0x820018DC)
+constexpr u32 kFullViewport = 0x82146974;  // ffxiii2-nx (EU TU6)
 // D3DRS_HIZWRITEENABLE's index in the render state table.
 constexpr u32 kRenderStateHiZWriteEnable = 97;
 
 // Guest memory Begin*Vertices hands out; the game writes one draw's vertices
 // into it before its next D3D call. One per device, as devices record on
 // different threads.
-constexpr u32 kVerticesScratchSize = 4u << 20;
+// Port 441 (2026-11-30; Theft4-NX's R3, renut_vertices_scratch_mb): 4 MiB by default, as before; read once.
+std::atomic<u32> g_vertices_scratch_size{0};  // port 455: as RingSinkSize (every BeginVertices reads it)
+u32 VerticesScratchSize() {
+  u32 size = g_vertices_scratch_size.load(std::memory_order_relaxed);
+  if (!size) [[unlikely]] {
+    size = u32(std::clamp(int(REXCVAR_GET(renut_vertices_scratch_mb)), 1, 16)) << 20;
+    g_vertices_scratch_size.store(size, std::memory_order_relaxed);
+  }
+  return size;
+}
 std::mutex g_vertices_scratch_mutex;  // devices call from their own threads
 std::unordered_map<u32, u32> g_vertices_scratch;
 
-u32 VerticesScratch(u32 device) {
+// Port 1419: the device last given its scratch here, and that scratch, in one word (read and written whole). A device's
+// scratch never changes, so whoever reads it reads the truth: the thread's own answers (a call for the thread's block on the
+// Switch) are only for a second device.
+std::atomic<uint64_t> g_vertices_scratch_last{0};
+[[gnu::noinline]] u32 VerticesScratchOther(u32 device);
+[[gnu::always_inline]] inline u32 VerticesScratch(u32 device) {
+  const uint64_t last = g_vertices_scratch_last.load(std::memory_order_relaxed);
+  if (u32(last >> 32) == device && last) [[likely]]
+    return u32(last);
+  return VerticesScratchOther(device);
+}
+u32 VerticesScratchOther(u32 device) {
+  // blur-nx (2026-11-17, the 24-hour run): a device's scratch never changes once made (the map is never erased), so
+  // the thread's last answers are kept and a Begin*Vertices draw takes the lock only for a device new to its thread.
+  thread_local u32 t_device[4], t_scratch[4];
+  const u32 slot = (device * 2654435761u) >> 30;
+  if (t_device[slot] == device && t_scratch[slot])
+    return t_scratch[slot];
   std::lock_guard lock(g_vertices_scratch_mutex);
   u32 &scratch = g_vertices_scratch[device];
   if (!scratch)
-    scratch = records::AllocPhysicalBlock(kVerticesScratchSize);
+    scratch = records::AllocPhysicalBlock(VerticesScratchSize());
+  t_device[slot] = device;
+  t_scratch[slot] = scratch;
+  if (scratch)
+    g_vertices_scratch_last.store((uint64_t(device) << 32) | scratch, std::memory_order_relaxed);
   return scratch;
 }
 
-bool Active() {
+// Port 1765: 'device' is in a step without its picture (backend/render_thread.h UnseenDevice): what it would draw is left out, what it
+// records into a command buffer is not.
+bool Active(u32 device) {
+  if (render_thread::UnseenDevice() == device && device && !IsRecordingCommandBuffer(device)) [[unlikely]]
+    return false;
   auto &s = State();
-  return s.host_ready && !s.shutting_down.load(std::memory_order_acquire);
+  // pgr4-nx (2026-12-10, the game thread's host code): relaxed, was acquire (at every draw hook; an acquire load holds
+  // every later load back until it completes): the flag only decides whether the draw is queued, and nothing read after
+  // it depends on the store that set it.
+  return s.host_ready && !s.shutting_down.load(std::memory_order_relaxed);
 }
 
 void StoreU32(u32 va, u32 value) {
@@ -126,93 +190,80 @@ bool ReadVector4(u32 va, float out[4]) {
   return true;
 }
 
-// ffxiii2-nx (2026-11-04, a diagnostic, either renderer): the first quad-list draws' first vertices and bound textures
-// (the title screen's glyphs), to compare the emulated run with Renut's.
-void Ffxiii2QuadDiag(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
-  if (primitive == 13) {
-    static uint32_t dumped = 0;
-    if (++dumped == 40) {  // the text, settled: all its vertices to logs/quad_vertices.bin
-      native::Device d = native::DeviceAt(device);
-      const u32 w0 = d ? d.W(native::off::VertexFetch + 17 * 8) : 0;
-      const u32 stride = d ? u32(d.B(native::off::StreamStrides)) * 4 : 0;
-      if (const auto *v = w0 ? GuestPhysicalPtr<const u8>((w0 & 0x1FFFFFFCu) + start_vertex * stride) : nullptr) {
-        if (FILE *f = std::fopen("logs/quad_vertices.bin", "wb")) {
-          std::fwrite(v, 1, size_t(vertex_count) * stride, f);
-          std::fclose(f);
-        }
-      }
-    }
-    static uint32_t logged = 0;
-    native::Device d = native::DeviceAt(device);
-    if (d && logged < 2) {
-      ++logged;
-      const u32 w0 = d.W(native::off::VertexFetch + 17 * 8);
-      const u32 stride = u32(d.B(native::off::StreamStrides)) * 4;
-      if (const auto *v = GuestPhysicalPtr<const be_u32>((w0 & 0x1FFFFFFCu) + start_vertex * stride)) {
-        std::string text;
-        for (u32 i = 0; i < 4 * stride / 4; ++i)
-          text += fmt::format(" {:08X}", u32(v[i]));
-        {
-          const u32 decl = d.W(d3d::kDeviceOffsetVertexDeclaration);
-          std::string dt;
-          if (const auto *dw = GuestPtr<const be_u32>(decl))
-            for (u32 i = 0; i < 24; ++i) dt += fmt::format(" {:08X}", u32(dw[i]));
-          RGPU_INFO("[ffxiii2] quad list draw: declaration {:08X}:{}", decl, dt);
-        }
-        RGPU_INFO("[ffxiii2] quad list draw: textures {:08X} {:08X} fetch {:08X} {:08X} stride {} start {} count {}:{}",
-                  d.W(0x3278), d.W(0x327C), w0, d.W(native::off::VertexFetch + 17 * 8 + 4), stride, start_vertex,
-                  vertex_count, text);
-      }
-    }
-  }
+// Port 1183 (mf2_nx; own_declaration_rule.h): a draw about to be queued or recorded takes the game's own vertex
+// declaration as it is now.
+[[gnu::always_inline]] inline void TakeOwnDeclaration(u32 device, DrawCall &call) {
+  if (g_own_declarations_seen.load(std::memory_order_relaxed)) [[unlikely]]
+    call.own_declaration = OwnDeclarationNow(device);
 }
 
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
-//                             UINT VertexCount) [0x8222C7A0]
+//                             UINT VertexCount) [0x821FB880]
+// Port 1419: with DrawIndexedVertices below: the usual draw queued from its words (QueuePlainDraw), any other DrawPlainOther's.
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
-  g_ffxiii2_diag[0].fetch_add(1, std::memory_order_relaxed);
-  if (!Active())
-    return;
-  if (primitive == 13 && REXCVAR_GET(ffxiii2_renut_diag_skip_quad_lists))
-    return;  // ffxiii2-nx (2026-11-04, a test): is the white the quad-list (glyph) draw?
-  DrawCall call;
-  call.primitive = primitive;
-  call.start_vertex = start_vertex;
-  call.count = vertex_count;
-  if (IsRecordingCommandBuffer(device))
-    RecordDraw(device, call, 0, 0);
-  else
-    QueueDraw(device, call, 0, 0);
+  QueuePlainDraw(device, primitive, start_vertex, vertex_count, 0, false);
+}
+
+// Port 1097 (smwos-nx, Web of Shadows; 2026-12-26; reworked): an index buffer whose header the game builds in per-frame
+// scratch memory, with its indices, and writes over before the render thread gets to the draw: the header's address was then
+// float data (crashes in the index read). With the key on, a draw made outside a command buffer checks the header and takes
+// the indices now, as DrawIndexedVerticesUP does (renut_up_index_cache keeps the copies that come again); a header that is
+// no index buffer's drops the draw, one whose byte order or range does not fit is left to the render thread, as before.
+// Off by default: every draw's indices copied on the game's thread, for a game that needs none of it.
+}  // namespace
+// (outside: backend/queued.cpp reads it, port 1419)
+REXCVAR_DEFINE_BOOL(renut_index_copy_at_draw, false, "Renut",
+                    "DrawIndexedVertices checks its index buffer's header and copies the draw's indices when the game "
+                    "makes the call, not when the render thread draws (smwos-nx: a game that reuses both within the "
+                    "frame crashed). Off by default: a copy at every indexed draw that other games do not need")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+// The draw's indices into 'call' as UP ones (their bytes in 'bytes', 0: left as they are); false: drop the draw.
+[[gnu::cold, gnu::noinline]] bool TakeIndicesAtDraw(u32 device, DrawCall &call, u32 &bytes) {
+  const u32 header = LoadU32(device + d3d::kDeviceOffsetIndexBuffer);
+  const auto *ib = header ? GuestPtr<const d3d::IndexBuffer>(header) : nullptr;
+  if (!ib || !call.count)
+    return true;
+  const u32 common = ib->resource.Common, address = ib->Address, size = ib->Size;
+  // A physical address, or one of the physical memory's views: 0x20000000-0x7FFFFFFF is neither.
+  if ((common & d3d::kCommonTypeMask) != u32(d3d::ResourceType::IndexBuffer) ||
+      (address >= 0x20000000u && address < 0x80000000u)) {
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      RGPU_WARN("[renut] DrawIndexedVertices with no index buffer at {:08X} (Common {:08X}, address {:08X}, size {:08X}; "
+                "{} indices from {}): dropped (renut_index_copy_at_draw)", header, common, address, size, call.count,
+                call.start_index);
+    return false;
+  }
+  const bool is32 = (common & d3d::kIndexBufferCommon32Bit) != 0;
+  const u32 each = is32 ? 4u : 2u, total = size / each;
+  const u8 *base = address < 0x20000000u ? GuestPhysicalPtr<const u8>(address) : GuestPtr<const u8>(address);
+  if (!base || d3d::IndexBufferEndian(common) != (is32 ? 2u : 1u) || call.count > total ||
+      call.start_index > total - call.count)
+    return true;
+  call.up_indices = base + size_t(call.start_index) * each;
+  call.up_indices_32 = is32;
+  call.start_index = 0;
+  bytes = call.count * each;
+  return true;
 }
 
 // void D3DDevice_DrawIndexedVertices(D3DDevice*, D3DPRIMITIVETYPE, INT BaseVertexIndex,
-//                                    UINT StartIndex, UINT IndexCount) [0x826567C8]
+//                                    UINT StartIndex, UINT IndexCount) [0x8263F358]
 void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                         u32 start_index, u32 index_count) {
-  g_ffxiii2_diag[0].fetch_add(1, std::memory_order_relaxed);
-  if (!Active())
-    return;
-  DrawCall call;
-  call.primitive = primitive;
-  call.indexed = true;
-  call.base_vertex = i32(base_vertex);
-  call.start_index = start_index;
-  call.count = index_count;
-  if (IsRecordingCommandBuffer(device))
-    RecordDraw(device, call, 0, 0);
-  else
-    QueueDraw(device, call, 0, 0);
+  QueuePlainDraw(device, primitive, start_index, index_count, base_vertex, true);
 }
 
 // void D3DDevice_DrawIndexedTessellatedVertices(D3DDevice*, D3DTESSPRIMITIVETYPE,
-//     INT BaseVertexIndex, UINT StartIndex, UINT IndexCount) [0x82230838]
+//     INT BaseVertexIndex, UINT StartIndex, UINT IndexCount) [0x821FF958]
 // Replaced like the other draws: the original's state flush binds the shader
 // from its microcode, and bugchecks (0xF5) on a tessellation shader without
 // the tessellation state the original SetVertexShader keeps. The draw is
 // tessellated on the host (DrawCall::tessellation).
 void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                                    u32 start_index, u32 index_count) {
-  if (!Active())
+  if (!Active(device))
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -221,6 +272,26 @@ void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u3
   call.base_vertex = i32(base_vertex);
   call.start_index = start_index;
   call.count = index_count;
+  TakeOwnDeclaration(device, call);
+  if (IsRecordingCommandBuffer(device))
+    RecordDraw(device, call, 0, 0);
+  else
+    QueueDraw(device, call, 0, 0);
+}
+
+// void D3DDevice_DrawTessellatedVertices(D3DDevice*, D3DTESSPRIMITIVETYPE, UINT StartVertex, UINT VertexCount)
+// Port 2179 (2026-12-30): Katamari's XDK has it (sub_824DA548) and nothing was bound there: D3D's own body ran on Renut's device. A patch
+// list without indices is the indexed draw with its patches from StartVertex on; another primitive has no indices to take its control points
+// from and is not drawn (PrepareTessellation says so).
+void D3DDevice_DrawTessellatedVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
+  if (!Active(device))
+    return;
+  DrawCall call;
+  call.primitive = primitive;
+  call.tessellation = true;
+  call.base_vertex = i32(start_vertex);
+  call.count = vertex_count;
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, 0, 0);
   else
@@ -228,10 +299,10 @@ void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u3
 }
 
 // void D3DDevice_DrawVerticesUP(D3DDevice*, D3DPRIMITIVETYPE, UINT VertexCount,
-//                               const void *pVertexStreamZeroData, UINT Stride) [0x8222E520]
+//                               const void *pVertexStreamZeroData, UINT Stride) [0x821FD698]
 void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, u32 data,
                                    u32 stride) {
-  if (!Active() || !data)
+  if (!Active(device) || !data)
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -239,6 +310,7 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
   call.up_vertices = GuestPtr<const u8>(data);
   call.up_stride = stride;
   call.up_vertex_count = vertex_count;
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, vertex_count * stride, 0);
   else
@@ -247,23 +319,33 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
 
 // void D3DDevice_DrawIndexedVerticesUP(D3DDevice*, D3DPRIMITIVETYPE, UINT MinVertexIndex,
 //     UINT NumVertices, UINT IndexCount, const void *pIndexData, D3DFORMAT IndexDataFormat,
-//     const void *pVertexStreamZeroData, UINT VertexStreamZeroStride) [0x82656728]
+//     const void *pVertexStreamZeroData, UINT VertexStreamZeroStride) [0x8263F2B8]
 void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_vertex,
                                           u32 num_vertices, u32 index_count, u32 index_data,
                                           u32 index_format, u32 vertex_data, u32 stride) {
-  if (!Active() || !index_data || !vertex_data)
+  if (!Active(device) || !index_data || !vertex_data)
+    return;
+  // deadpool-nx (deadpool_up_min_vertex): the vertices the indices can name only (D3D: MinVertexIndex <= every index <
+  // MinVertexIndex + NumVertices); BindStreams reads from base vertex + the lowest index, the same vertex as before.
+  static std::atomic<int8_t> up_min_vertex_slot{0};  // port 1178
+  const bool up_min_vertex =
+      ::rex::LatchedFlag(up_min_vertex_slot, [] { return bool(REXCVAR_GET(deadpool_up_min_vertex)); });
+  if (up_min_vertex && (!num_vertices || !index_count))
     return;
   DrawCall call;
   call.primitive = primitive;
   call.indexed = true;
+  if (up_min_vertex)
+    call.base_vertex = -i32(min_vertex);
   call.count = index_count;
   call.up_indices = GuestPtr<const u8>(index_data);
   call.up_indices_32 = (index_format & 4) != 0;  // D3DFMT_INDEX32
-  call.up_vertices = GuestPtr<const u8>(vertex_data);
+  call.up_vertices = GuestPtr<const u8>(up_min_vertex ? vertex_data + min_vertex * stride : vertex_data);
   call.up_stride = stride;
-  call.up_vertex_count = min_vertex + num_vertices;
+  call.up_vertex_count = up_min_vertex ? num_vertices : min_vertex + num_vertices;
   const u32 vertex_bytes = call.up_vertex_count * stride;
   const u32 index_bytes = index_count * (call.up_indices_32 ? 4 : 2);
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, vertex_bytes, index_bytes);
   else
@@ -271,14 +353,16 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
 }
 
 // void *D3DDevice_BeginVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT VertexCount,
-//                               UINT VertexStreamZeroStride) [0x8222CC50]
+//                               UINT VertexStreamZeroStride) [0x821FBD30]
 // Callers write the vertices, then end inline by restoring m_pRing from the
 // device, so the draw's state is captured now and its vertices copied at the
 // device's next hook (FlushDeferredVertices).
-u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
-  const u64 bytes = u64(vertex_count) * stride;
-  if (!bytes || bytes > kVerticesScratchSize)
+// Port 1636 (host code round 2, 2026-12-27): the usual one goes from its words (backend/queued.h QueueBeginUsual), any other here.
+[[gnu::noinline]] u32 BeginVerticesOther(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
+  const u64 size = u64(vertex_count) * stride;
+  if (!size || size > VerticesScratchSize())
     return 0;
+  const u32 bytes = u32(size);
   // The inline end: m_pRing = [device + kDeviceOffsetVerticesRingEnd].
   StoreU32(device + d3d::kDeviceOffsetVerticesRingEnd,
            LoadU32(device + u32(offsetof(d3d::Device, m_pRing))));
@@ -292,16 +376,53 @@ u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u3
   call.up_vertices = GuestPtr<const u8>(scratch);
   call.up_stride = stride;
   call.up_vertex_count = vertex_count;
+  TakeOwnDeclaration(device, call);
   // Either way the device's previous Begin*Vertices data leaves the scratch
   // before the game writes this draw's over it.
   if (IsRecordingCommandBuffer(device))
-    RecordDeferredDraw(device, call, call.up_vertices, u32(bytes));
-  else if (Active())
-    QueueDeferredDraw(device, call, call.up_vertices, u32(bytes));
-  else
+    RecordDeferredDraw(device, call, call.up_vertices, bytes);
+  else if (Active(device)) {
+    if (!g_own_declarations_seen.load(std::memory_order_relaxed))
+      KeepBeginWay(device, scratch, VerticesScratchSize());  // (for its next ones)
+    if (const u32 at = JoinImmediateRun(device, call, bytes, VerticesScratchSize()))  // port 1760: behind the waiting draw's
+      return scratch + at;
+    QueueDeferredDraw(device, call, call.up_vertices, bytes);
+  } else
     FlushDeferredVertices(device);
   return scratch;
 }
+u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
+  if (const u32 scratch = QueueBeginUsual(device, primitive, vertex_count, stride)) [[likely]]
+    return scratch;
+  return BeginVerticesOther(device, primitive, vertex_count, stride);
+}
+
+}  // namespace
+
+// Port 1419: DrawVertices and DrawIndexedVertices that are not the usual draw (queued.h): the hooks' own steps.
+void renut::gpu::DrawPlainOther(u32 device, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  if (!Active(device))
+    return;
+  DrawCall call;
+  call.primitive = primitive;
+  call.indexed = indexed;
+  call.base_vertex = i32(base_vertex);
+  (indexed ? call.start_index : call.start_vertex) = start;
+  call.count = count;
+  TakeOwnDeclaration(device, call);
+  if (IsRecordingCommandBuffer(device)) {
+    RecordDraw(device, call, 0, 0);
+    return;
+  }
+  u32 index_bytes = 0;
+  static std::atomic<int8_t> copy_at_draw{0};  // port 1097 (its key; port 1419: latched without a guard)
+  if (indexed && ::rex::LatchedFlag(copy_at_draw, [] { return bool(REXCVAR_GET(renut_index_copy_at_draw)); }) &&
+      !TakeIndicesAtDraw(device, call, index_bytes)) [[unlikely]]
+    return;
+  QueueDraw(device, call, 0, index_bytes);
+}
+
+namespace {
 
 // A clear: the renderer's, recorded or queued, then N&B's device work.
 // whole_target: BeginTiling's, of one tile's worth of EDRAM, which on the
@@ -311,7 +432,7 @@ void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], f
   const ClearRect *host_rect = whole_target ? nullptr : rect;
   if (IsRecordingCommandBuffer(device))
     RecordClear(device, flags, host_rect, color, z, stencil);
-  else if (Active())
+  else if (Active(device))
     QueueClear(device, flags, host_rect, color, z, stencil);
   const native::Rect native_rect = rect ? native::Rect{rect->x1, rect->y1, rect->x2, rect->y2}
                                         : native::Rect{};
@@ -324,10 +445,15 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
              u32 clear_stencil, u32 parameters) {
   float color[4] = {0, 0, 0, 0};
   const bool has_color = color_va && ReadVector4(color_va, color);
+  // Port 618 (f3-nx v1.0.1, f3_resolve_lock_readback): the destination noted here, on the game's thread, when the resolve
+  // is issued: the render thread's note comes after the work queued before it, so a lock right after the resolve found
+  // the texture not noted yet (three saves of four in F3NX's logs). Nothing while the key is off.
+  if (dest_texture && dest_level == 0 && dest_slice == 0)
+    NoteResolvedTextureVa(dest_texture);
   if (IsRecordingCommandBuffer(device)) {
     RecordResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                   has_color ? color : nullptr, clear_z, clear_stencil);
-  } else if (Active()) {
+  } else if (Active(device)) {
     QueueResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                  has_color ? color : nullptr, clear_z, clear_stencil);
   }
@@ -336,7 +462,7 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
 }
 
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect,
-//                       const D3DVECTOR4 *pColor, float Z, DWORD Stencil) [0x822811A0]
+//                       const D3DVECTOR4 *pColor, float Z, DWORD Stencil) [0x8224F110]
 // Z takes r7's slot, so Stencil arrives in r8.
 void D3DDevice_ClearF_hook(u32 device, u32 flags, u32 rect_va, u32 color_va, double z,
                            u32 /*z_slot*/, u32 stencil) {
@@ -349,7 +475,7 @@ void D3DDevice_ClearF_hook(u32 device, u32 flags, u32 rect_va, u32 color_va, dou
 }
 
 // void D3DDevice_Clear(D3DDevice*, DWORD Count, const D3DRECT *pRects, DWORD Flags,
-//     D3DCOLOR Color, float Z, DWORD Stencil) [0x822812C8]: ClearF with the
+//     D3DCOLOR Color, float Z, DWORD Stencil) [0x8224F238]: ClearF with the
 // color as a vector (XMLoadColor: each byte as 1 + b / 2^23, scaled by
 // 2^23 / 255 and offset), per rect. Z takes r8's slot.
 void D3DDevice_Clear_hook(u32 device, u32 count, u32 rects_va, u32 flags, u32 color_argb,
@@ -374,22 +500,12 @@ void D3DDevice_Clear_hook(u32 device, u32 count, u32 rects_va, u32 flags, u32 co
 // void D3DDevice_Resolve(D3DDevice*, DWORD Flags, const D3DRECT *pSourceRect,
 //     D3DBaseTexture *pDestTexture, const D3DPOINT *pDestPoint, UINT DestLevel,
 //     UINT DestSliceOrFace, const D3DVECTOR4 *pClearColor, float ClearZ,
-//     DWORD ClearStencil, const D3DRESOLVE_PARAMETERS *pParameters) [0x8222D6C8]
+//     DWORD ClearStencil, const D3DRESOLVE_PARAMETERS *pParameters) [0x821FC7A0]
 // ClearZ is in f1 and takes the first stack slot; ClearStencil and pParameters
 // are in the two after it.
 void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture, u32 point_va,
                             u32 dest_level, u32 dest_slice, u32 color_va, double clear_z,
                             u32 /*z_slot*/, u32 clear_stencil, u32 parameters) {
-  g_ffxiii2_diag[1].fetch_add(1, std::memory_order_relaxed);
-  {  // ffxiii2-nx (2026-11-04, a diagnostic): the first 40 resolves' destinations (header, base, format, size, flags).
-    static uint32_t logged = 0;
-    if (logged < 40) {
-      ++logged;
-      const auto *h = dest_texture ? GuestPtr<const be_u32>(dest_texture) : nullptr;
-      RGPU_INFO("[ffxiii2] resolve {}: flags {:X} dest {:08X} fetch {:08X} {:08X} {:08X} level {} slice {}", logged, flags,
-                dest_texture, h ? u32(h[8]) : 0, h ? u32(h[9]) : 0, h ? u32(h[10]) : 0, dest_level, dest_slice);
-    }
-  }
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
   i32 dest_x = 0, dest_y = 0;
@@ -397,40 +513,108 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
     dest_x = i32(u32(p[0]));
     dest_y = i32(u32(p[1]));
   }
+  // ffxiii2-nx: moved here, before the resolve is queued: held resolves and their clears (port 796) compare the rects too.
+  // (A recorded resolve is moved when it is replayed: render/draw.cpp ResolveStateLocked.)
+  if (has_rect && g_ffxiii2_tiles.size() >= 2 && !IsRecordingCommandBuffer(device)) [[unlikely]] {
+    static const bool tile_resolves = REXCVAR_GET(ffxiii2_renut_tile_resolves);
+    const u32 count = u32(std::min<size_t>(g_ffxiii2_tiles.size(), 16));
+    const u32 mask = native::DeviceOf(device).W(d3d::kDeviceOffsetPredication);
+    if (tile_resolves && MoveResolveToTile(g_ffxiii2_tiles.data(), count, OnlyTile(mask ? mask : ~0u, count), dest_x, dest_y, rect)) {
+      static u32 logged = 0;
+      if (logged < 8) {
+        ++logged;
+        RGPU_INFO("[ffxiii2] tiled resolve moved to ({},{})-({},{}) -> dest ({},{})", rect.x1, rect.y1, rect.x2, rect.y2, dest_x, dest_y);
+      }
+    }
+  }
   Resolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y, dest_level,
           dest_slice, color_va, float(clear_z), clear_stencil, parameters);
 }
 
-// void D3DDevice_BeginTiling(D3DDevice*, DWORD Flags, DWORD Count,
-//     const D3DRECT *pTileRects, const D3DVECTOR4 *pClearColor, float ClearZ,
-//     DWORD ClearStencil) [0x822788A0]
+// void D3DDevice_BeginTiling(D3DDevice*, DWORD Count, const D3DRECT *pTileRects,
+//     const D3DVECTOR4 *pClearColor) [0x82215510]: TU3's build dropped the
+// arguments BeginTiling never used (Flags, ClearZ, ClearStencil).
 // The surfaces bound from here to EndTiling are backed by targets covering
 // every tile (SetTilingExtentLocked). N&B's BeginTiling clears with Z 0.0 and
-// stencil 0 (its ClearZ and ClearStencil go unused), unless the device records
-// a one-pass Z pass (Flags3 0x20); its ring segment for the tiles is left out.
-void D3DDevice_BeginTiling_hook(u32 device, u32 /*flags*/, u32 count, u32 rects_va, u32 color_va,
-                                double /*clear_z*/, u32 /*z_slot*/, u32 /*clear_stencil*/) {
+// stencil 0, unless the device records a one-pass Z pass (Flags3 0x20); its
+// ring segment for the tiles is left out.
+// katamari-nx (2026-10-30): XDK 2.0.5632's BeginTiling keeps the full public form, BeginTiling(Flags, Count,
+// pTileRects, pClearColor, ClearZ, ClearStencil) (sub_824EFBC8: r4 Flags, r5 Count, r6 rects, r7 colour, f1 Z,
+// r9 stencil). It clears with ClearZ / ClearStencil and keeps them at +0x3390 / +0x3394 for EndTiling (stfs f31 /
+// stw r24 there), stores Flags at +0x337C, sets Flags3 0x20 (and 0x10 with Flags bit 2) when Flags has bit 1, and
+// skips its first clear when Flags has bit 0 or Flags3 has 0x20. KatamariBeginTiling passes those through; N&B's
+// update form (no Flags, Z 0.0, stencil 0) is the call with flags 0 and the default clear values.
+static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u32 flags, float clear_z,
+                            u32 clear_stencil);
+void D3DDevice_BeginTiling_hook(u32 device, u32 count, u32 rects_va, u32 color_va) {
+  BeginTilingImpl(device, count, rects_va, color_va, 0, 0.0f, 0);
+}
+// The clear BeginTiling makes: everything bound, 'width' x 'height' from the corner (the largest tile, from its origin: it covers
+// a tile of EDRAM), with the viewport and scissor rect as they were after it. Port 2008: a function of its own, for BeginZPass.
+static void ClearTile(native::Device d, u32 device, u32 width, u32 height, const float (&color)[4], float clear_z,
+                      u32 clear_stencil) {
+  // The viewport (x, y, width, height, min z, max z) and scissor rect, for
+  // after the clear.
+  float viewport[6];
+  for (u32 i = 0; i < 6; ++i)
+    viewport[i] = d.F(d3d::kDeviceOffsetViewport + i * 4);  // dmc_devil-nx: d3d.h's (katamari-nx: 0x3170->0x3160)
+  i32 scissor[4];
+  for (u32 i = 0; i < 4; ++i)
+    scissor[i] = i32(d.W(native::off::ScissorRect + i * 4));
+  native::SetViewport(d, kFullViewport);
+  native::SetScissorRect(d, 0, 0, 0xFFFF, 0xFFFF);  // dword_82001190
+  const ClearRect rect{0, 0, i32(width), i32(height)};
+  Clear(device, 0x3F, &rect, color, clear_z, clear_stencil, true);
+  native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
+                      viewport[5]);
+  native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
+}
+static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u32 flags, float clear_z,
+                            u32 clear_stencil) {
+  if (render_thread::g_push_look.hold_passes) [[likely]]
+    cold_start::AskPass(cold_start::Pass::kTiles);  // port 1889: this function's own code and what it sends
   native::Device d = native::DeviceAt(device);
   if (!d)
     return;
-  std::vector<ClearRect> tiles;
-  for (u32 i = 0; i < count; ++i) {
-    ClearRect rect;
-    if (!ReadRect(rects_va + i * 16, rect))
-      break;
-    tiles.push_back(rect);
+  if (flags & 2) {
+    d.SetB(native::off::Flags3, d.B(native::off::Flags3) | 0x20 | ((flags & 4) ? 0x10 : 0));
   }
-  count = u32(tiles.size());
+  // Port 1639 (host code round 2, 2026-12-27): the tiles read into an array of this call's own (more than 16, which the device has no room for: a
+  // vector as before), and sent in one block with their extent; it was five allocations each frame (the vector growing, its copy, the function).
+  constexpr u32 kFewTiles = 16;
+  ClearRect few[kFewTiles];
+  std::vector<ClearRect> many;
+  const bool are_few = count <= kFewTiles;
+  u32 read = 0;
+  for (; read < count; ++read) {
+    ClearRect rect;
+    if (!ReadRect(rects_va + read * 16, rect))
+      break;
+    if (are_few) [[likely]]
+      few[read] = rect;
+    else
+      many.push_back(rect);
+  }
+  const ClearRect *const tiles = are_few ? few : many.data();
+  count = read;
   if (!IsRecordingCommandBuffer(device)) {
     FlushDeferredVertices(device);
-    u32 width = 0, height = 0;
-    for (const ClearRect &rect : tiles) {
-      width = std::max(width, u32(rect.x2));
-      height = std::max(height, u32(rect.y2));
+    struct TilesItem {
+      u32 width = 0, height = 0, count = 0;
+    };
+    static_assert(std::is_trivially_copyable_v<ClearRect> && alignof(ClearRect) <= alignof(TilesItem));
+    auto *const item = new (::operator new(sizeof(TilesItem) + count * sizeof(ClearRect))) TilesItem;  // (the rects behind it)
+    item->count = count;
+    for (u32 i = 0; i < count; ++i) {
+      item->width = std::max(item->width, u32(tiles[i].x2));
+      item->height = std::max(item->height, u32(tiles[i].y2));
     }
-    render_thread::Queue([tiles, width, height] {
-      SetTilingExtentLocked(width, height);
-      SetTilesLocked(tiles.data(), u32(tiles.size()));
+    if (count)
+      std::memcpy(static_cast<void *>(item + 1), tiles, count * sizeof(ClearRect));
+    render_thread::Queue([item] {
+      SetTilingExtentLocked(item->width, item->height);
+      SetTilesLocked(reinterpret_cast<const ClearRect *>(item + 1), item->count);
+      ::operator delete(item);
     });
   }
 
@@ -449,46 +633,32 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 /*flags*/, u32 count, u32 rects_
   }
   d.SetW(native::off::TilingExtent, extent_x);
   d.SetW(native::off::TilingExtent + 4, extent_y);
-  d.SetW(0x34FC, 0);
+  d.SetW(native::off::TilingFlags, flags);  // XDK 2.0.5632 keeps Flags there (N&B's update: 0)
 
-  if (!(d.B(native::off::Flags3) & 0x20)) {
+  if (!(flags & 1) && !(d.B(native::off::Flags3) & 0x20)) {
     // The largest tile, from its origin: its clear covers a tile of EDRAM.
     u32 width = 0, height = 0;
     for (u32 i = 0; i < count; ++i) {
       width = std::max(width, u32(tiles[i].x2) - d.W(native::off::TileOrigins + i * 8));
       height = std::max(height, u32(tiles[i].y2) - d.W(native::off::TileOrigins + i * 8 + 4));
     }
-    // The viewport (x, y, width, height, min z, max z) and scissor rect, for
-    // after the clear.
-    float viewport[6];
-    for (u32 i = 0; i < 6; ++i)
-      viewport[i] = d.F(0x32E0 + i * 4);
-    i32 scissor[4];
-    for (u32 i = 0; i < 4; ++i)
-      scissor[i] = i32(d.W(native::off::ScissorRect + i * 4));
-    native::SetViewport(d, kFullViewport);
-    native::SetScissorRect(d, 0, 0, 0xFFFF, 0xFFFF);  // dword_82001190
-    const ClearRect rect{0, 0, i32(width), i32(height)};
     float color[4] = {0, 0, 0, 0};
     if (color_va)
       ReadVector4(color_va, color);
-    Clear(device, 0x3F, &rect, color, 0.0f, 0, true);
-    native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
-                        viewport[5]);
-    native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
+    ClearTile(d, device, width, height, color, clear_z, clear_stencil);
   }
   if (const auto *color = color_va ? GuestPtr<const u8>(color_va) : nullptr)
-    std::memcpy(d.bytes + 0x3508, color, 16);
+    std::memcpy(d.bytes + native::off::TilingClearColor, color, 16);  // port 1099: named (d3d_native.h)
   else
-    std::memset(d.bytes + 0x3508, 0, 16);
-  d.SetF(0x3500, 0.0f);  // flt_82000D18
-  d.SetW(0x3504, 0);
+    std::memset(d.bytes + native::off::TilingClearColor, 0, 16);
+  d.SetF(native::off::TilingClearZ, clear_z);  // flt_82000D18 (XDK 2.0.5632: the ClearZ argument)
+  d.SetW(native::off::TilingClearStencil, clear_stencil);  // XDK 2.0.5632: the ClearStencil argument
 
   const u32 target = d.W(native::off::RenderTargets);
-  d.SetW(0x332C, target ? target : d.W(native::off::DepthStencil));
+  d.SetW(native::off::TilingSurface, target ? target : d.W(native::off::DepthStencil));
   for (u32 i = 0; i < 5; ++i)  // the 4 targets, then depth
     d.SetW(native::off::TilingSurfaces + i * 4, d.W(native::off::RenderTargets + i * 4));
-  d.SetW(0x3328, 2);
+  d.SetW(native::off::TilingState, 2);
   d.SetB(native::off::Flags, d.B(native::off::Flags) | 0x20);
   d.SetW(native::off::PredicationSet, 0);
   native::UpdateTilePredicated(d);
@@ -502,29 +672,59 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 /*flags*/, u32 count, u32 rects_
   native::ResetAllState(d);
 }
 
-// HRESULT D3DDevice_EndTiling(D3DDevice*, DWORD ResolveFlags,
-//     const D3DRECT *pResolveRects, D3DBaseTexture *pDestTexture,
-//     const D3DVECTOR4 *pClearColor, float ClearZ, DWORD ClearStencil,
-//     const D3DRESOLVE_PARAMETERS *pParameters) [0x82212328]
-// N&B's EndTiling resolves each tile's rect (ResolveFlags 0x300: color and
-// depth cleared) with BeginTiling's clear values, the last one with
-// pClearColor, Z 1.0 and stencil 0; ResolveFlags, pResolveRects, ClearZ,
-// ClearStencil and pParameters go unused. The host resolve reads each rect
-// from the full-size target. Left out: the tiles' ring segment, D3D's
-// WorkerDpc callback that replays it per tile, and its fence's packets.
-u32 D3DDevice_EndTiling_hook(u32 device, u32 /*resolve_flags*/, u32 /*rects_va*/,
-                             u32 dest_texture, u32 color_va, double /*clear_z*/, u32 /*z_slot*/,
-                             u32 /*clear_stencil*/, u32 /*parameters*/) {
+// HRESULT D3DDevice_EndTiling(D3DDevice*, D3DBaseTexture *pDestTexture,
+//     const D3DVECTOR4 *pClearColor) [0x821B17C0]: TU3's build dropped the
+// arguments EndTiling never used (ResolveFlags, pResolveRects, ClearZ,
+// ClearStencil, pParameters).
+// N&B's EndTiling resolves each tile's rect (flags 0x300: color and depth
+// cleared) with BeginTiling's clear values, the last one with pClearColor,
+// Z 1.0 and stencil 0. The host resolve reads each rect from the full-size
+// target. Left out: the tiles' ring segment, D3D's WorkerDpc callback that
+// replays it per tile, and its fence's packets.
+// katamari-nx (2026-10-30): XDK 2.0.5632's EndTiling keeps the full form, EndTiling(ResolveFlags, pResolveRects,
+// pDestTexture, pClearColor, ClearZ, ClearStencil, pParameters) (sub_824F0150: r4, r5, r6, r7, f1, r9, r10). Every
+// tile but the last resolves with ResolveFlags | 0x100 when a colour target is bound (+0x3090) | 0x200 when a depth
+// surface is (+0x30A0), BeginTiling's clear values (+0x3380 colour, +0x3390 Z, +0x3394 stencil) and no parameters;
+// the last with ResolveFlags, the caller's colour, Z, stencil and parameters. The dest point is each tile's origin
+// in both. (N&B's update dropped these arguments: always 0x300, then Z 1.0, stencil 0.) The game passes no
+// pResolveRects (all three calls at 0x8272F2E0..0x8272F384).
+// Port 2177 (naughty-bear-nx 4af571b0, 2026-12-22): a game that does pass pResolveRects gets them: sub_824F0150 takes r5's array in the place of
+// the device's tile rects (+0x31C8) for both the source rect and the dest point (the rect's own corner, before its end is rounded up to 8), one
+// rect a tile. It was logged and the tiles resolved instead. Naughty Bear shows other cameras on TVs in the corner of the picture: each is
+// its own tiled pass into the picture's texture with the TV's rect here; the tile's whole rect went over the picture, black but for the TV.
+REXCVAR_DEFINE_BOOL(renut_tiling_resolve_rects, true, "Renut",
+                    "EndTiling with pResolveRects resolves those rects, one a tile, each to its own place, as D3D does (a view drawn into "
+                    "a part of the picture). false: the tiles' whole rects, as before. Nothing changes in a game that passes none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects_va, u32 dest_texture, u32 color_va,
+                         float clear_z, u32 clear_stencil, u32 params);
+u32 D3DDevice_EndTiling_hook(u32 device, u32 dest_texture, u32 color_va) {
+  return EndTilingImpl(device, false, 0x300, 0, dest_texture, color_va, 1.0f, 0, 0);
+}
+static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects_va, u32 dest_texture, u32 color_va,
+                         float clear_z, u32 clear_stencil, u32 params) {
   native::Device d = native::DeviceAt(device);
   if (!d)
     return 0;
   const u32 count = d.W(native::off::TileCount);
+  bool own_rects = false;
+  if (rects_va && dest_texture) [[unlikely]] {  // port 2177
+    static const bool on = REXCVAR_GET(renut_tiling_resolve_rects);
+    own_rects = on;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+      RGPU_INFO("[renut] EndTiling with pResolveRects 0x{:08X} ({} tiles): {} (renut_tiling_resolve_rects)", rects_va, count,
+                on ? "its rects are resolved" : "the tiles' whole rects resolved instead");
+  }
   if (dest_texture) {
     for (u32 i = 0; i < count; ++i) {
       const u32 tile = native::off::TileRects + i * 16;
       ClearRect rect{i32(d.W(tile)), i32(d.W(tile + 4)), i32(d.W(tile + 8)), i32(d.W(tile + 12))};
+      if (own_rects) [[unlikely]]
+        ReadRect(rects_va + i * 16, rect);  // (one that cannot be read: the tile's)
+      const i32 dest_x = rect.x1, dest_y = rect.y1;
       // A tile at the surface's edge resolves to a multiple of 8.
-      const u32 surface = d.W(0x332C);
+      const u32 surface = d.W(native::off::TilingSurface);
       const auto *s = surface ? GuestPtr<const be_u32>(surface) : nullptr;
       const u32 size = s ? u32(s[9]) : 0;
       if (u32(rect.x2) == (size >> 18) + 1)
@@ -534,13 +734,19 @@ u32 D3DDevice_EndTiling_hook(u32 device, u32 /*resolve_flags*/, u32 /*rects_va*/
       native::SetPredication(d, 3u << (i * 2));
       native::SetRenderState(d, kRenderStateHiZWriteEnable,
                              (d.B(native::off::Flags3) & 0x20) ? 0 : 2);
-      const i32 dest_x = i32(d.W(tile)), dest_y = i32(d.W(tile + 4));
       if (i + 1 < count) {
-        Resolve(device, 0x300, &rect, dest_texture, dest_x, dest_y, 0, 0, device + 0x3508,
-                d.F(0x3500), d.W(0x3504), 0);
+        u32 flags = resolve_flags;
+        if (katamari) {
+          if (d.W(native::off::RenderTargets))
+            flags |= 0x100;
+          if (d.W(native::off::DepthStencil))
+            flags |= 0x200;
+        }
+        Resolve(device, flags, &rect, dest_texture, dest_x, dest_y, 0, 0, device + native::off::TilingClearColor,
+                d.F(native::off::TilingClearZ), d.W(native::off::TilingClearStencil), 0);
       } else {
-        Resolve(device, 0x300, &rect, dest_texture, dest_x, dest_y, 0, 0, color_va,
-                1.0f /*flt_82000D0C*/, 0, 0);
+        Resolve(device, resolve_flags, &rect, dest_texture, dest_x, dest_y, 0, 0, color_va,
+                clear_z /*N&B: flt_82000C1C*/, clear_stencil, params);
       }
     }
   }
@@ -555,14 +761,14 @@ u32 D3DDevice_EndTiling_hook(u32 device, u32 /*resolve_flags*/, u32 /*rects_va*/
 
   d.SetB(native::off::Flags3, d.B(native::off::Flags3) & 0xCF);
   d.SetB(native::off::Flags, d.B(native::off::Flags) & 0xDF);
-  d.SetW(0x332C, 0);
+  d.SetW(native::off::TilingSurface, 0);
   d.SetW(native::off::PredicationSet, 0);
   native::UpdateTilePredicated(d);
   d.SetW(native::off::RunPredicationState, 0);
   d.SetW(native::off::Predication, ~0u);
   d.SetW(native::off::TilePredication, 0);
   d.SetW(native::off::RunPredication, 0);
-  // sub_82210138: the segment's fence, unless the device's command memory ran
+  // sub_821DF678: the segment's fence, unless the device's command memory ran
   // out (EndCommandBuffer marks a device so until the next Begin).
   const bool out_of_memory = (d.B(native::off::Flags1) & 0x20) != 0;
   if (out_of_memory) {
@@ -586,20 +792,48 @@ u32 D3DDevice_EndTiling_hook(u32 device, u32 /*resolve_flags*/, u32 /*rects_va*/
   return 0;
 }
 
+// Port 2008 (splatterhouse-nx, 2026-12-25): void D3DDevice_BeginZPass(D3DDevice*, DWORD Flags) and HRESULT D3DDevice_EndZPass(D3DDevice*), around
+// a game's opaque draws. The console records the draws between them once and runs them twice, depth first: the picture is that of one run, which is
+// what the renderer draws. Their own code writes packets for the ring and patches them, which nothing here reads. What must be kept is
+// BeginZPass's clear: BeginTiling with Flags bit 1 (a one-pass Z pass: Flags3 0x20 until EndTiling) leaves its clear to it.
+// A port binds them at its addresses (splatterhouse-nx: sub_8223B7B0 and sub_8223BF60, its CDevice's layout as Sonic 4's).
+// Port 2179 (2026-12-30): Katamari's XDK 2.0.5632 has them, against what port 2008 said: sub_824F0610 (r4 = Flags; the device's Flags 0x20 or a
+// KickOff, the word 0x83000000 at the segments' write pointer, the largest tile over TileRects - TileOrigins, then BeginTiling's
+// clear values from TilingClearColor / Z / Stencil: SetPredication 1 and ClearF 0x30, SetPredication 2 and ClearF 0x3F or 0xF, viewport and scissor
+// put back) and sub_824F0958 (an HRESULT). Two methods of an object of the game's call them (sub_8271F8F8, sub_8271F948). No run has shown a call.
+constexpr u32 kDeviceTiles = (native::off::TileOrigins - native::off::TileRects) / 16;  // the tiles a device has room for: 15
+void D3DDevice_BeginZPass_hook(u32 device, u32 /*flags*/) {
+  native::Device d = native::DeviceAt(device);
+  if (!d || (d.W(native::off::TilingFlags) & 1) || !(d.B(native::off::Flags3) & 0x20))
+    return;  // (no clear asked for, or BeginTiling has made it)
+  u32 width = 0, height = 0;
+  for (u32 i = 0, count = std::min(u32(d.W(native::off::TileCount)), kDeviceTiles); i < count; ++i) {
+    width = std::max(width, d.W(native::off::TileRects + i * 16 + 8) - d.W(native::off::TileOrigins + i * 8));
+    height = std::max(height, d.W(native::off::TileRects + i * 16 + 12) - d.W(native::off::TileOrigins + i * 8 + 4));
+  }
+  if (!width || !height)
+    return;
+  float color[4];
+  for (u32 i = 0; i < 4; ++i)
+    color[i] = d.F(native::off::TilingClearColor + i * 4);
+  ClearTile(d, device, width, height, color, d.F(native::off::TilingClearZ), d.W(native::off::TilingClearStencil));
+}
+u32 D3DDevice_EndZPass_hook(u32 /*device*/) { return 0; }
+
 // void D3DDevice_BeginExport(D3DDevice*, DWORD Index, D3DResource*, DWORD Flags)
-// [0x82269618]. The renderer finds a draw's memexport streams in its shaders.
+// [0x82237FE8]. The renderer finds a draw's memexport streams in its shaders.
 void D3DDevice_BeginExport_hook(u32 device, u32 index, u32 resource, u32 flags) {
   native::BeginExport(native::DeviceAt(device), index, resource, flags);
 }
 
 // void D3DDevice_EndExport(D3DDevice*, DWORD Index, D3DResource*, DWORD Flags)
-// [0x822693B0]: the resource is busy until the current fence, which completes
+// [0x82237D80]: the resource is busy until the current fence, which completes
 // once the render thread has written the stream's results.
 void D3DDevice_EndExport_hook(u32 device, u32 index, u32 resource, u32 flags) {
   native::EndExport(native::DeviceAt(device), index, resource, flags);
 }
 
-// void D3DDevice_Present(D3DDevice*) [0x82654778]: the automatic back buffer
+// void D3DDevice_Present(D3DDevice*) [0x826352B8]: the automatic back buffer
 // resolved into the automatic front buffer, then Swap. N&B creates its device
 // without an automatic front buffer, so its callers (XUI, the threaded movie
 // player) have nothing to resolve to.
@@ -610,12 +844,12 @@ void D3DDevice_Present_hook(u32 device) {
   FlushDeferredVertices(device);
   float viewport[6];
   for (u32 i = 0; i < 6; ++i)
-    viewport[i] = d.F(0x32E0 + i * 4);
+    viewport[i] = d.F(d3d::kDeviceOffsetViewport + i * 4);  // dmc_devil-nx: d3d.h's (katamari-nx: 0x3170->0x3160)
   i32 scissor[4];
   for (u32 i = 0; i < 4; ++i)
     scissor[i] = i32(d.W(native::off::ScissorRect + i * 4));
   native::SetRenderTarget(d, 0, d.W(native::off::AutoBackBuffer));
-  // SynchronizeToPresentationInterval (0x8228A748): its swap callback and wait
+  // SynchronizeToPresentationInterval (0x82258778): its swap callback and wait
   // go into the ring; the swap is pending.
   native::SetPredication(d, 0);
   d.SetB(native::off::Flags1, d.B(native::off::Flags1) | d3d::kSwapFlagPending);
@@ -626,401 +860,172 @@ void D3DDevice_Present_hook(u32 device) {
   native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
                       viewport[5]);
   native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
-  native::Swap(device, front_buffer, device + 0x36DC);
+  native::Swap(device, front_buffer, device + native::off::SwapParameters);
+  // katamari-nx: one game frame ends at Present (N&B's ended at its appMainDraw hook, renut_engine/FPS.cpp): frame
+  // time, the Switch profiler's frame marks, the stall watchdog. blur-nx (2026-11-17): g_banjo_game_frames is counted
+  // in the Swap hook (device.cpp) that native::Swap above runs: Blur swaps without Present.
+  banjo::profiler::FrameBoundary();
+  // Port 2182: here nothing of a frame is in the making and no lock is held; the overlay goes on by itself (PresentOverlayOnly, as during a
+  // load) and the menu reads the pad itself.
+  static const bool menu_pauses = REXCVAR_GET(renut_menu_pauses_game);
+  if (menu_pauses) [[unlikely]]
+    WaitWhileMenuOpen([] { return blur::g_renut_game_menu_open.load(std::memory_order_relaxed); },
+                      [] { std::this_thread::sleep_for(std::chrono::milliseconds(kMenuPauseSleepMs)); },
+                      [] {
+#if defined(__SWITCH__)
+                        os::switch_stall_watch::OnFrame();
+#endif
+                      });
 }
 
-// void D3DDevice_SetVertexShader(D3DDevice*, D3DVertexShader*) [0x8222A0A8]
+// void D3DDevice_SetVertexShader(D3DDevice*, D3DVertexShader*) [0x821F90D8]
 void D3DDevice_SetVertexShader_hook(u32 device, u32 shader) {
   native::SetVertexShader(native::DeviceAt(device), shader);
 }
 
-// void D3DDevice_SetPixelShader(D3DDevice*, D3DPixelShader*) [0x82226730]
+// void D3DDevice_SetPixelShader(D3DDevice*, D3DPixelShader*) [0x821F58A8]
 void D3DDevice_SetPixelShader_hook(u32 device, u32 shader) {
   native::SetPixelShader(native::DeviceAt(device), shader);
 }
 
 } // namespace
 
-// ffxiii2-nx (2026-11-06, k234, a diagnostic for the intro's every-other-frame face): from the device's swap count
-// ffxiii2_diag_draw_chains_at, for ffxiii2_diag_draw_chains_frames swaps, every draw's guest call chain (the caller's
-// LR and 10 frames up) with its count per swap; capturas/draw_chains.txt. The chains present only in every other swap
-// are the face's path; their first frame above the common one is where the game decides.
-REXCVAR_DEFINE_INT32(ffxiii2_diag_draw_chains_at, 0, "FFXIII2/Diag",
-                     "Diagnostic: record draw call chains from this device swap count (0 = off)");
-REXCVAR_DEFINE_INT32(ffxiii2_diag_draw_chains_frames, 40, "FFXIII2/Diag",
-                     "Diagnostic: ffxiii2_diag_draw_chains_at records this many swaps");
-// FFXIII-2-Native-Switch P6 (2026-11-09): the depth surface last bound (hooks/state.cpp), in each chain's key, so the
-// shadow passes' draws can be told from the scene's.
-std::atomic<uint32_t> g_ffns_diag_depth{0};
-namespace {
-std::mutex g_chain_mutex;
-std::unordered_map<std::string, std::vector<u16>> g_chains;
-bool g_chains_written = false;
-std::atomic<uint32_t> g_note_calls[2];
-void NoteDrawChain(PPCContext &ctx, char kind) {
-  g_note_calls[kind == 'I'].fetch_add(1, std::memory_order_relaxed);
-  static const int32_t at = REXCVAR_GET(ffxiii2_diag_draw_chains_at);
-  if (at <= 0)
-    return;
-  static const u32 frames = u32(std::max<int32_t>(1, REXCVAR_GET(ffxiii2_diag_draw_chains_frames)));
-  // The title device's swap count (the indexed draws come on another device: intro_i recorded none with r3's).
-  const u32 title = Video::GuestDevice();
-  const auto *sw = title ? GuestPtr<const be_u32>(title + 16968) : nullptr;
-  if (!sw)
-    return;
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);  // k235: the Swap calls (pass_counts numbering)
-  if (swaps < u32(at))
-    return;
-  std::lock_guard lock(g_chain_mutex);
-  if (g_chains_written)
-    return;
-  if (swaps >= u32(at) + frames) {
-    g_chains_written = true;
-    if (FILE *f = std::fopen("capturas/draw_chains.txt", "w")) {
-      std::fprintf(f, "swaps %d..%u, %zu chains: per-swap draw counts | kind lr chain\n", at, u32(at) + frames - 1,
-                   g_chains.size());
-      for (const auto &[chain, counts] : g_chains) {
-        std::string row;
-        for (u16 c : counts)
-          row += fmt::format("{} ", c);
-        std::fprintf(f, "%s| %s\n", row.c_str(), chain.c_str());
-      }
-      std::fclose(f);
-    }
-    RGPU_INFO("[ffxiii2] draw chains written: {} chains; calls so far: DrawVertices {}, DrawIndexedVertices {}, draw "
-              "hooks {}",
-              g_chains.size(), g_note_calls[0].load(), g_note_calls[1].load(), g_ffxiii2_diag[0].load());
+BANJO_RENUT_HOOK(sub_82860100, D3DDevice_DrawVertices_hook);  // D3DDevice_DrawVertices  // katamari-nx: N&B sub_821FB880, signature 0.90 (next 0.77)
+BANJO_RENUT_HOOK(sub_82860518, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices  // katamari-nx: N&B sub_8263F358, signature 0.87 (next 0.78)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DA9C0, D3DDevice_DrawIndexedTessellatedVertices_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_DrawIndexedTessellatedVertices  // katamari-nx: N&B sub_821FF958, signature 0.86 (next 0.65)
+BANJO_RENUT_HOOK(sub_8285FAD8, D3DDevice_DrawVerticesUP_hook);  // D3DDevice_DrawVerticesUP  // katamari-nx: N&B sub_821FD698, D3DDevice_DrawVerticesUP: BeginVertices-style reserve, reads VerticesRingEnd +13428 (N&B +13444) and the flags +10940; sig 0.69/0.55
+BANJO_RENUT_UNHOOKED_HOOK(sub_824DA548, D3DDevice_DrawTessellatedVertices_hook) /* ffxiii2-nx: unhooked */;  // port 2179
+BANJO_RENUT_UNHOOKED_HOOK(sub_8263F2B8, D3DDevice_DrawIndexedVerticesUP_hook);  // D3DDevice_DrawIndexedVerticesUP  // katamari-nx: not hooked (D3DDevice_DrawIndexedVerticesUP: no counterpart found (sig 0.32))
+BANJO_RENUT_HOOK(sub_8285F618, D3DDevice_BeginVertices_hook);  // D3DDevice_BeginVertices  // katamari-nx: N&B sub_821FBD30, signature 0.87 (next 0.70)
+// asura-nx: HRESULT D3DDevice_BeginIndexedVertices(D3DDevice*, D3DPRIMITIVETYPE, INT BaseVertexIndex, UINT NumVertices,
+//     UINT IndexCount, D3DFORMAT IndexDataFormat, UINT VertexStreamZeroStride, void **ppIndexData, void **ppVertexData):
+// r3-r10 and the ninth argument at sp+84. The vertices and the indices go to the device's scratch (indices after the
+// vertices, 16-byte aligned) and the draw is deferred like BeginVertices'; the inline end is EndIndexedVertices.
+// A port binds it at its address with BANJO_RENUT_HOOK_RAW (asura-nx: sub_82999080), or, where its XDK has none, with
+// BANJO_RENUT_UNHOOKED_HOOK_RAW. Port 2179: Katamari's is sub_824D97B8 (docs/katamari-notes.md had it, unbound): r3 to r10 as above, the
+// ninth argument from sp+84, 4-byte indices with 4 in the format, E_OUTOFMEMORY and two nulls without room. The game's sub_8271F658 calls it
+// for a mesh without a vertex buffer, then EndIndexedVertices (sub_824D9CE8: the ring pointer kept here, back).
+// (Unlike BeginVertices, asura-nx's form does not record into a command buffer being recorded.)
+// deadpool-nx (8c90b5ca): its BeginIndexedVertices recorded a draw inside a command buffer being recorded, as
+// BeginVertices does here (RecordDeferredDraw, its indices copied at the device's next hooked call with its vertices).
+REXCVAR_DEFINE_BOOL(deadpool_begin_indexed_record, true, "Banjo/Enhancements",
+                    "deadpool-nx: a BeginIndexedVertices draw (a port that binds the hook) made while the device records "
+                    "a command buffer goes into that buffer, as BeginVertices' does. false: queued at once, as "
+                    "asura-nx's form (and the console never) does")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_824D97B8) {  // D3DDevice_BeginIndexedVertices
+  const u32 device = ctx.r3.u32;
+  const u32 primitive = ctx.r4.u32;
+  const i32 base_vertex = i32(ctx.r5.u32);
+  const u32 num_vertices = ctx.r6.u32;
+  const u32 index_count = ctx.r7.u32;
+  const u32 index_format = ctx.r8.u32;
+  const u32 stride = ctx.r9.u32;
+  const u32 pp_index_data = ctx.r10.u32;
+  const u32 pp_vertex_data = LoadU32(ctx.r1.u32 + 84u);
+  const bool indices_32 = (index_format & 4u) != 0;  // D3DFMT_INDEX32
+  const u64 vert_bytes = u64(num_vertices) * stride;
+  const u64 idx_bytes = u64(index_count) * (indices_32 ? 4u : 2u);
+  const u64 vert_aligned = (vert_bytes + 15ull) & ~15ull;
+  const u64 idx_padded = (idx_bytes + 3ull) & ~3ull;
+  if (!vert_bytes || !idx_bytes || vert_aligned + idx_padded > VerticesScratchSize()) {
+    if (pp_index_data)
+      StoreU32(pp_index_data, 0);
+    if (pp_vertex_data)
+      StoreU32(pp_vertex_data, 0);
+    ctx.r3.u64 = kE_OUTOFMEMORY;
     return;
   }
-  std::string chain = fmt::format("{} z{:08X} {:08X} d{}:", kind, g_ffns_diag_depth.load(std::memory_order_relaxed),
-                                  u32(ctx.lr), ctx.r3.u32 == title ? 'T' : 'O');
-  u32 sp = ctx.r1.u32;
-  for (int depth = 0; depth < 10; ++depth) {
-    const auto *p = GuestPtr<const be_u32>(sp);
-    if (!p)
-      break;
-    const u32 up = u32(*p);
-    if (up <= sp || up - sp > 0x10000u)
-      break;
-    const auto *l = GuestPtr<const be_u32>(up - 8);
-    if (!l)
-      break;
-    chain += fmt::format(" {:08X}", u32(*l));
-    if ((up & 0xFFFu) == 0)  // the stack's top: nothing above (reading it faulted, intro_h)
-      break;
-    sp = up;
+  const u32 scratch = VerticesScratch(device);
+  if (!scratch) {
+    if (pp_index_data)
+      StoreU32(pp_index_data, 0);
+    if (pp_vertex_data)
+      StoreU32(pp_vertex_data, 0);
+    ctx.r3.u64 = kE_OUTOFMEMORY;
+    return;
   }
-  auto &counts = g_chains[chain];
-  counts.resize(frames);
-  ++counts[swaps - u32(at)];
+  StoreU32(device + d3d::kDeviceOffsetVerticesRingEnd,
+           LoadU32(device + u32(offsetof(d3d::Device, m_pRing))));
+  const u32 vert_scratch = scratch;
+  const u32 idx_scratch = scratch + u32(vert_aligned);
+  if (pp_index_data)
+    StoreU32(pp_index_data, idx_scratch);
+  if (pp_vertex_data)
+    StoreU32(pp_vertex_data, vert_scratch);
+  DrawCall call;
+  call.primitive = primitive;
+  call.indexed = true;
+  call.base_vertex = base_vertex;
+  call.count = index_count;
+  call.up_vertices = GuestPtr<const u8>(vert_scratch);
+  call.up_stride = stride;
+  call.up_vertex_count = num_vertices;
+  call.up_indices = GuestPtr<const u8>(idx_scratch);
+  call.up_indices_32 = indices_32;
+  static std::atomic<int8_t> record_slot{0};  // port 1178
+  const bool record = ::rex::LatchedFlag(record_slot, [] { return bool(REXCVAR_GET(deadpool_begin_indexed_record)); });
+  TakeOwnDeclaration(device, call);
+  if (record && IsRecordingCommandBuffer(device))
+    RecordDeferredDraw(device, call, call.up_vertices, u32(vert_bytes), call.up_indices, u32(idx_bytes));
+  else if (Active(device))
+    QueueDeferredDraw(device, call, call.up_vertices, u32(vert_bytes), call.up_indices, u32(idx_bytes));
+  else
+    FlushDeferredVertices(device);
+  ctx.r3.u64 = 0;
 }
-// k234 h: FF's render-list calls (the face's prepass/shadow draws are missing from every other swap's lists,
-// draw_chains intro_n: 36/20 and 34/26 a swap): each call's caller and first arguments, counted per swap.
-}  // namespace
-REXCVAR_DEFINE_BOOL(ffxiii2_diag_pass_counts, false, "FFXIII2/Diag",
-                    "Diagnostic, either renderer: per Swap, FF's pass-1 list calls (sub_82972D48 from 829858EC) and those "
-                    "of the intro face's first part (6B3BB7F0); capturas/pass_counts.txt every 300 swaps");
-extern std::atomic<uint32_t> g_ffxiii2_swap_calls;  // hooks/device.cpp
-namespace {
-constexpr u32 kPassCountSwaps = 40000;
-std::vector<uint16_t> g_pass_total(kPassCountSwaps), g_pass_face(kPassCountSwaps);
-std::atomic<u32> g_first_face_swap{0};
-// k235: the face item's inserts per swap (count, its +25 flag byte at the last one, the last caller).
-std::vector<uint16_t> g_ins_count(kPassCountSwaps);
-std::vector<uint8_t> g_ins_flags(kPassCountSwaps);
-std::vector<uint32_t> g_ins_lr(kPassCountSwaps), g_ins_lr2(kPassCountSwaps);
-void NotePassCount(PPCContext &ctx) {
-  static const bool on = REXCVAR_GET(ffxiii2_diag_pass_counts);
-  if (!on)
-    return;
-  const u32 n = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (n >= kPassCountSwaps)
-    return;
-  // k239 (the Switch gave 0 on every swap): every call counted in the 6th field, the face's caller in the 5th, so
-  // a caller check that does not hold on a platform shows as such
-  ++g_ins_lr2[n];
-  if (ctx.r3.u32 == 0x6B3BB7F0u)
-    g_ins_lr[n] = u32(ctx.lr);
-  if (u32(ctx.lr) != 0x829858ECu)
-    return;
-  ++g_pass_total[n];
-  if (ctx.r3.u32 == 0x6B3BB7F0u) {
-    ++g_pass_face[n];
-    u32 none = 0;
-    g_first_face_swap.compare_exchange_strong(none, n);  // k235: the face_object window starts here
-  }
+// Port 1720 (gpu/d3d/code_ahead.h): what a Clear and a Resolve run.
+RENUT_CODE_PIECE(g_code_clear_hook, kClear, &Clear, 9);
+RENUT_CODE_PIECE(g_code_clear_queue, kClear, &renut::gpu::QueueClear, 7);
+RENUT_CODE_PIECE(g_code_resolve_hook, kResolve, &Resolve, 16);
+RENUT_CODE_PIECE(g_code_resolve_queue, kResolve, &renut::gpu::QueueResolve, 37);
+BANJO_RENUT_HOOK(sub_8286BB18, D3DDevice_ClearF_hook);  // D3DDevice_ClearF  // katamari-nx: N&B sub_8224F110, D3DDevice_ClearF: sig 0.71/0.40; reads the targets +12432.. and tiling surfaces +12720.. as N&B +12448 / +12736
+BANJO_RENUT_HOOK(sub_8286BC50, D3DDevice_Clear_hook);  // D3DDevice_Clear  // katamari-nx: N&B sub_8224F238, signature 0.84 (next 0.36)
+BANJO_RENUT_HOOK(sub_8286A988, D3DDevice_Resolve_hook);  // D3DDevice_Resolve  // katamari-nx: N&B sub_821FC7A0, signature 0.78 (next 0.33)
+BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82246798, D3DDevice_BeginTiling_hook);  // D3DDevice_BeginTiling: N&B's update form, see below
+BANJO_RENUT_UNHOOKED_HOOK(sub_821E17C0, D3DDevice_EndTiling_hook);  // D3DDevice_EndTiling: N&B's update form, see below
+// katamari-nx (2026-10-30): XDK 2.0.5632's BeginTiling (sub_824EFBC8: it stores the count at TileCount +0x31C4 and
+// the targets at TilingSurfaces +0x31B0, where the zones put N&B's fields; the game calls it at 0x8271E62C) and
+// EndTiling (sub_824F0150: sig 0.66/0.36, resolves through Resolve sub_824F12B8; called at 0x8272F2E0..0x8272F384),
+// with their full arguments read from the registers (the float argument takes r8's place: ClearStencil is r9).
+#if 0  // ffxiii2-nx: Katamari XDK 2.0.5632 BeginTiling/EndTiling replaced by pass-through sub_8285CC20/sub_8285CF90 below
+BANJO_RENUT_UNHOOKED_RAW(sub_824EFBC8) {
+  BeginTilingImpl(ctx.r3.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r4.u32, float(ctx.f1.f64), ctx.r9.u32);
 }
-}  // namespace
-void Ffxiii2SwapNoted() {
-  static const bool on = REXCVAR_GET(ffxiii2_diag_pass_counts);
-  const u32 n = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (on && n < kPassCountSwaps) {  // k237: the device's vertical blank count at each Swap (the 3rd field)
-    const u32 title = Video::GuestDevice();
-    const auto *blanks = title ? GuestPtr<const be_u32>(title + 16952) : nullptr;
-    g_ins_count[n] = blanks ? uint16_t(u32(*blanks)) : 0;
-  }
-  if (!on || n % 300 != 0 || n > kPassCountSwaps)
-    return;
-  if (FILE *f = std::fopen("capturas/pass_counts.txt", "w")) {
-    for (u32 i = 0; i < n; i += 50) {
-      std::fprintf(f, "%u:", i);
-      for (u32 j = i; j < std::min(n, i + 50); ++j)
-        std::fprintf(f, " %u/%u/%u/%02X/%08X/%08X", g_pass_total[j], g_pass_face[j], g_ins_count[j], g_ins_flags[j],
-                     g_ins_lr[j], g_ins_lr2[j]);
-      std::fprintf(f, "\n");
-    }
-    std::fclose(f);
-  }
+BANJO_RENUT_UNHOOKED_RAW(sub_824F0150) {
+  ctx.r3.u64 = EndTilingImpl(ctx.r3.u32, true, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, float(ctx.f1.f64),
+                             ctx.r9.u32, ctx.r10.u32);
 }
-namespace {
-void NoteFfCall(PPCContext &ctx, const char *tag) {
-  if (tag[0] == 'p' && tag[4] == '1')
-    NotePassCount(ctx);
-  static const int32_t at = REXCVAR_GET(ffxiii2_diag_draw_chains_at);
-  if (at <= 0)
-    return;
-  static const u32 frames = u32(std::max<int32_t>(1, REXCVAR_GET(ffxiii2_diag_draw_chains_frames)));
-  const u32 title = Video::GuestDevice();
-  const auto *sw = title ? GuestPtr<const be_u32>(title + 16968) : nullptr;
-  if (!sw)
-    return;
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);  // k235: the Swap calls (pass_counts numbering)
-  if (swaps < u32(at) || swaps >= u32(at) + frames)
-    return;
-  const std::string key = fmt::format("{} lr {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r6 {:08X}", tag, u32(ctx.lr),
-                                      ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
-  std::lock_guard lock(g_chain_mutex);
-  if (g_chains_written)
-    return;
-  auto &counts = g_chains[key];
-  counts.resize(frames);
-  ++counts[swaps - u32(at)];
-}
-}  // namespace
+#endif
+BANJO_RENUT_UNHOOKED_HOOK(sub_BeginZPass, D3DDevice_BeginZPass_hook);  // D3DDevice_BeginZPass: a port's address (port 2008)
+BANJO_RENUT_UNHOOKED_HOOK(sub_EndZPass, D3DDevice_EndZPass_hook);  // D3DDevice_EndZPass: a port's address (port 2008)
+BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237FE8, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport  // katamari-nx: not hooked (D3DDevice_BeginExport: XDK 2.0.5632 has no memexport functions (as feedingfrenzy2-nx found for 6534))
+BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237D80, D3DDevice_EndExport_hook);  // D3DDevice_EndExport  // katamari-nx: not hooked (D3DDevice_EndExport: as above)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824E9428, D3DDevice_Present_hook) /* ffxiii2-nx: unhooked */;  // D3DDevice_Present  // katamari-nx: N&B sub_826352B8, D3DDevice_Present: SynchronizeToPresentationInterval sub_824E89E8, Resolve sub_824F12B8, KickOff sub_824E0298, then Swap sub_824E8E90; sig 0.43/0.26
+// Port 1409 (host code round, 2026-12-27): SetVertexShader and SetPixelShader for the drawing device, in the hook itself
+// (QuickHook, banjo_renut_select.h; d3d_native_setters.h): the words native::SetVertexShader and SetPixelShader keep, stored
+// and marked by the same rule.
+namespace banjo::renut_gpu {
+RENUT_QUICK_HOOK_RECORDERS(D3DDevice_SetVertexShader_hook,
+                 const bool other = d.ChangeW(::renut::gpu::native::setters::kVertexShader, ctx.r4.u32);
+                 d.SetB(::renut::gpu::native::off::Flags2, d.B(::renut::gpu::native::off::Flags2) & 0x7F);
+                 if (recording)  // (banjo-nx, 2026-12-29: the hints are for the drawing thread's draw)
+                   return true;
+                 if (::renut::gpu::native::g_setter_hot.round4 & ::renut::gpu::native::kRound4AskBinding)  // port 1591
+                   ::renut::gpu::AskLastBinding(ctx.r4.u32);
+                 if (other && ::renut::gpu::native::setters::AsksForRecords())  // port 1831
+                   ::renut::gpu::ask_ahead::Shader(ctx.r4.u32);
+                 return true;)
+RENUT_QUICK_HOOK_RECORDERS(D3DDevice_SetPixelShader_hook,
+                 if (d.ChangeW(::renut::gpu::native::setters::kPixelShader, ctx.r4.u32) && !recording &&
+                     ::renut::gpu::native::setters::AsksForRecords())  // port 1831
+                   ::renut::gpu::ask_ahead::Shader(ctx.r4.u32);
+                 return true;)
+}  // namespace banjo::renut_gpu
+BANJO_RENUT_HOOK(sub_82849080, D3DDevice_SetVertexShader_hook);  // D3DDevice_SetVertexShader  // katamari-nx: N&B sub_821F90D8, signature 0.87 (next 0.75)
+BANJO_RENUT_HOOK(sub_82848E78, D3DDevice_SetPixelShader_hook);  // D3DDevice_SetPixelShader
 
-
-// FFXIII-2-Native-Switch P6 item 2 (2026-11-09, draw distance): ffns_diag_node_dump_at = a swap count: during that
-// swap FF's mesh items (sub_82972D48) with their transforms and every draw with the vertex shader constants c0-c31,
-// to ffns_node_dump.txt (tools/build/p6_node_dump_patch.py). 0 = off.
-REXCVAR_DEFINE_INT32(ffns_diag_node_dump_at, 0, "FFNS/Diag",
-                     "Diagnostic: at this swap count, one swap of FF's mesh items and draws with their vertex constants "
-                     "to ffns_node_dump.txt (0 = off)");
-#if REX_PLATFORM_SWITCH
-extern "C" const char *RexSwitchLogDir(void);  // the SDK's log folder (app/src/profiler/cpu_profiler_switch.cpp)
-#endif
-namespace ffns_node {
-std::atomic<uint32_t> g_rctx{0};
-std::mutex g_mutex;
-std::string g_text;
-int g_state = 0;  // 0 waiting, 1 recording, 2 written
-u32 W(u32 va) {
-  const auto *p = GuestPtr<const be_u32>(va);
-  return p ? u32(*p) : 0;
-}
-float F(u32 va) {
-  const auto *p = GuestPtr<const be_u32>(va);
-  return p ? std::bit_cast<float>(u32(*p)) : NAN;
-}
-std::string Floats(u32 va, int n) {
-  std::string s;
-  for (int i = 0; i < n; ++i)
-    s += fmt::format(" {:.6g}", F(va + 4 * u32(i)));
-  return s;
-}
-bool Recording() {
-  static const int32_t at = REXCVAR_GET(ffns_diag_node_dump_at);
-  if (at <= 0)
-    return false;
-  static std::atomic<bool> done{false};
-  if (done.load(std::memory_order_relaxed))
-    return false;
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (swaps < u32(at))
-    return false;
-  std::lock_guard lock(g_mutex);
-  if (g_state == 2)
-    return false;
-  if (swaps > u32(at)) {
-    g_state = 2;
-    done.store(true, std::memory_order_relaxed);
-#if REX_PLATFORM_SWITCH
-    const std::string path = std::string(RexSwitchLogDir()) + "ffns_node_dump.txt";  // <NRO folder>/logs/rex/
-#else
-    const std::string path = "ffns_node_dump.txt";
-#endif
-    if (FILE *f = std::fopen(path.c_str(), "w")) {
-      std::fputs(g_text.c_str(), f);
-      std::fclose(f);
-    }
-    RGPU_INFO("[ffns] node dump written: {} bytes", g_text.size());
-    return false;
-  }
-  if (g_state == 0) {
-    g_state = 1;
-    g_text += fmt::format("# ffns node dump, swap {}\n", at);
-  }
-  return true;
-}
-void Append(const std::string &s) {
-  std::lock_guard lock(g_mutex);
-  if (g_state == 1)
-    g_text += s;
-}
-u32 Draws() { return g_note_calls[0].load(std::memory_order_relaxed) + g_note_calls[1].load(std::memory_order_relaxed); }
-void NoteDraw(PPCContext &ctx, char kind) {
-  if (!Recording())
-    return;
-  const u32 dev = ctx.r3.u32;
-  const u32 rctx = g_rctx.load(std::memory_order_relaxed);
-  const u32 node = rctx ? W(rctx + 804) : 0;
-  const u32 vsf = dev + u32(offsetof(d3d::Device, m_Constants) + offsetof(d3d::Constants, VertexShaderF));
-  // the guest call chain (saved LR of 6 frames up)
-  std::string chain;
-  u32 sp = ctx.r1.u32;
-  for (int depth = 0; depth < 6; ++depth) {
-    const u32 up = W(sp);
-    if (up <= sp || up - sp > 0x10000u)
-      break;
-    chain += fmt::format(" {:08X}", W(up - 8));
-    if ((up & 0xFFFu) == 0)
-      break;
-    sp = up;
-  }
-  Append(fmt::format("D {} dev {:08X} z {:08X} lr {:08X} node {:08X} vt {:08X} args {:X} {:X} {:X} {:X} chain{} |",
-                     kind, dev, g_ffns_diag_depth.load(std::memory_order_relaxed), u32(ctx.lr), node,
-                     node ? W(node) : 0, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, chain) +
-         Floats(vsf, 128) + "\n");
-}
-}  // namespace ffns_node
-
-#if KATAMARI_RENUT_HOOKS
-#define FFXIII2_CALL_NOTE(sub, tag)            \
-  REX_EXTERN(__imp__##sub);                    \
-  extern "C" REX_FUNC(sub) {                   \
-    NoteFfCall(ctx, tag);                      \
-    __imp__##sub(ctx, base);                   \
-  }
-// FFXIII-2-Native-Switch (2026-11-10, the options menu's "Draw distance"): FF's placed mesh items (people, props: the
-// item's model -> transform at +136, its matrix at +48 with the position in the last row) farther than this many metres
-// from the camera (the render context's camera matrix at +480, its position in the last column) are not drawn in the
-// scene passes (the list walk's call sites 829858E8 / 82985A94). Items without a placed transform (the town, the
-// landscape) are always drawn, as are the shadow passes' items. 0 = the original. NOT pixel-identical.
-REXCVAR_DEFINE_INT32(ffns_draw_distance, 0, "FFNS/Graphics",
-                     "Draw distance for FF's placed objects in metres (0 = the original; NOT pixel-identical)");
-namespace {
-bool FfnsBeyondDrawDistance(u32 node, u32 rctx, u32 lr) {
-  const int32_t limit = REXCVAR_GET(ffns_draw_distance);
-  if (limit <= 0 || (lr != 0x829858ECu && lr != 0x82985A98u))
-    return false;
-  const auto word = [](u32 va) -> u32 {
-    const auto *p = GuestPtr<const be_u32>(va);
-    return p ? u32(*p) : 0u;
-  };
-  const auto real = [&](u32 va) { return std::bit_cast<float>(word(va)); };
-  const u32 model = word(node + 344);
-  const u32 xf = model ? word(model + 136) : 0;
-  if (!xf || !rctx)
-    return false;
-  const float x = real(xf + 96), y = real(xf + 100), z = real(xf + 104);
-  if (x == 0.0f && y == 0.0f && z == 0.0f)
-    return false;  // no placed position: the scene's own geometry
-  const float cx = real(rctx + 492), cy = real(rctx + 508), cz = real(rctx + 524);
-  const float dx = x - cx, dy = y - cy, dz = z - cz;
-  const float d2 = dx * dx + dy * dy + dz * dz;
-  return std::isfinite(d2) && d2 > float(limit) * float(limit);
-}
-}  // namespace
-// FFXIII-2-Native-Switch P6 item 2: FFXIII2_CALL_NOTE plus the node dump (ffns_diag_node_dump_at).
-REX_EXTERN(__imp__sub_82972D48);
-extern "C" REX_FUNC(sub_82972D48) {
-  NoteFfCall(ctx, "pass1");
-  const u32 node = ctx.r3.u32, rctx = ctx.r4.u32;
-  if (FfnsBeyondDrawDistance(node, rctx, u32(ctx.lr)))
-    return;
-  ffns_node::g_rctx.store(rctx, std::memory_order_relaxed);
-  const bool rec = ffns_node::Recording();
-  std::string pre;
-  u32 draws0 = 0;
-  if (rec) {
-    using ffns_node::W;
-    static bool ctx_dumped = false;
-    if (!ctx_dumped) {
-      ctx_dumped = true;
-      ffns_node::Append(fmt::format("C {:08X} |", rctx) + ffns_node::Floats(rctx, 0xC00) + "\n");
-    }
-    const u32 model = W(node + 344), xf = model ? W(model + 136) : 0;
-    pre = fmt::format("N {:08X} lr {:08X} vt {:08X} model {:08X} xf {:08X} m152 {:08X} m172 {:08X} n424 {:.6g} | XF",
-                      node, u32(ctx.lr), W(node), model, xf, model ? W(model + 152) : 0, model ? W(model + 172) : 0,
-                      ffns_node::F(node + 424)) +
-          (xf ? ffns_node::Floats(xf + 48, 16) : std::string(" -"));
-    draws0 = ffns_node::Draws();
-  }
-  __imp__sub_82972D48(ctx, base);
-  if (rec)
-    ffns_node::Append(pre + fmt::format(" | draws {} | W", ffns_node::Draws() - draws0) +
-                      ffns_node::Floats(rctx + 416, 16) + " | V" + ffns_node::Floats(rctx + 480, 16) + "\n");
-}
-#undef FFXIII2_CALL_NOTE
-#endif
-
-#if KATAMARI_RENUT_HOOKS
-REX_EXTERN(__imp__sub_82860518);
-extern "C" REX_FUNC(sub_82860518) {  // ffxiii2-nx: BANJO_RENUT_HOOK plus NoteDrawChain
-  NoteDrawChain(ctx, 'I');
-  ffns_node::NoteDraw(ctx, 'I');  // P6 item 2 diagnostic
-  if (::banjo::renut_gpu::Active()) {
-    ::rex::ppc::HostToGuestFunction<D3DDevice_DrawIndexedVertices_hook>(ctx, base);
-    return;
-  }
-  __imp__sub_82860518(ctx, base);
-}
-REX_EXTERN(__imp__sub_82860100);
-extern "C" REX_FUNC(sub_82860100) {  // ffxiii2-nx: BANJO_RENUT_HOOK plus Ffxiii2QuadDiag in either renderer
-  NoteDrawChain(ctx, 'V');
-  ffns_node::NoteDraw(ctx, 'V');  // P6 item 2 diagnostic
-  Ffxiii2QuadDiag(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
-  if (::banjo::renut_gpu::Active()) {
-    ::rex::ppc::HostToGuestFunction<D3DDevice_DrawVertices_hook>(ctx, base);
-    return;
-  }
-  __imp__sub_82860100(ctx, base);
-}
-#endif
-BANJO_RENUT_UNHOOKED_HOOK(sub_82860100_registered_above, D3DDevice_DrawVertices_hook);  // D3DDevice_DrawVertices  // N&B sub_8222C7A0  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82860518_registered_above, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices  // N&B sub_826567C8  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt); k234: hooked above
-#if 0  // bejeweled3-nx: N&B sub_82230838 (D3DDevice_DrawIndexedTessellatedVertices) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_8243C578, D3DDevice_DrawIndexedTessellatedVertices_hook);  // D3DDevice_DrawIndexedTessellatedVertices  // N&B sub_82230838  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-#if 0  // bejeweled3-nx: N&B sub_8222E520 (D3DDevice_DrawVerticesUP) is not linked in Bejeweled 3
-BANJO_RENUT_HOOK(sub_8285FAD8, D3DDevice_DrawVerticesUP_hook);  // D3DDevice_DrawVerticesUP  // N&B sub_8222E520  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-#endif
-// ffxiii2-nx: FFXIII-2 links it: sub_8285FAD8 (device, prim, count, data, stride) = BeginVertices + memcpy (the D3D trace).
-BANJO_RENUT_HOOK(sub_8285FAD8, D3DDevice_DrawVerticesUP_hook);  // D3DDevice_DrawVerticesUP
-#if 0  // bejeweled3-nx: N&B sub_82656728 (D3DDevice_DrawIndexedVerticesUP) is not linked in Bejeweled 3
-BANJO_RENUT_UNHOOKED_HOOK(sub_8243B818, D3DDevice_DrawIndexedVerticesUP_hook);  // D3DDevice_DrawIndexedVerticesUP  // N&B sub_82656728  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-#endif
-BANJO_RENUT_HOOK(sub_8285F618, D3DDevice_BeginVertices_hook);  // D3DDevice_BeginVertices  // N&B sub_8222CC50  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-BANJO_RENUT_HOOK(sub_8286BB18, D3DDevice_ClearF_hook);  // D3DDevice_ClearF  // N&B sub_822811A0  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-BANJO_RENUT_HOOK(sub_8286BC50, D3DDevice_Clear_hook);  // D3DDevice_Clear  // N&B sub_822812C8  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-// peggle1-nx: Peggle 1's D3DDevice_Resolve has N&B's signature and the game calls it directly (Peggle 2's was a
-// wrapper around an internal resolve with two more arguments).
-// bejeweled3-nx: Bejeweled 3's is Peggle 2's again: the public D3DDevice_Resolve, N&B's signature, is the 19-insn
-// wrapper sub_82301020 (the game, Present and sub_8230C2D0 call it), which calls the internal resolve sub_822FFEC8
-// with two more arguments (r6 = r7 = 0, the destination texture moved to r8). The hook sits on the wrapper.
-BANJO_RENUT_HOOK(sub_8286A988, D3DDevice_Resolve_hook);  // D3DDevice_Resolve  // N&B sub_8222D6C8  // ffxiii2-nx: the D3D trace (out/ff_hook_map.txt)
-// ffxiii2-nx (2026-11-04, the battle image split in two halves): FF draws its 3D scene in two predicated tiles (2x
-// MSAA 1280x720 does not fit the EDRAM). Zuma's Revenge, the hook map's source, has no tiling, so these stayed unhooked
-// and Renut drew every tile's pass into one target with no tile rects. Found in FF's generated code: sub_8285CC20 stores
-// the tile count at device +0x3344 and copies the 16-byte rects to +0x3348 (native::off::TileCount / TileRects) in a
-// loop over r5/r6 (BeginTiling); sub_8285CF90 reads those rects back, takes the destination texture in r6 and calls
-// D3DDevice_Resolve (sub_8286A988) per tile (EndTiling). Both reset the bin mask/select through sub_8284C338.
-// tile1 then showed the main pass without depth (every tiled draw: no depth target, depth control 0): N&B's native
-// replacements of BeginTiling/EndTiling rewrite the device (ResetAllState, the ring segment, fences) with N&B's
-// layout and steps, and the sky, drawn last, covered Chaos Bahamut. So FF's own functions run, and the renderer is only
-// told the tiles: their rects after BeginTiling (the targets cover every tile, draws predicated to one tile are cut to
-// it, ComputeViewport) and the end after EndTiling. N&B's replacements stay compiled, unused.
-BANJO_RENUT_UNHOOKED_HOOK(ffxiii2_n_and_b_begin_tiling, D3DDevice_BeginTiling_hook);
-BANJO_RENUT_UNHOOKED_HOOK(ffxiii2_n_and_b_end_tiling, D3DDevice_EndTiling_hook);
+// ffxiii2-nx: pass-through BeginTiling / EndTiling hooks (FF draws 2x MSAA 1280x720 in 2 predicated tiles).
 BANJO_RENUT_HOOK_RAW(sub_8285CC20) {  // D3DDevice_BeginTiling(device, flags, count, rects, ...)
   const u32 device = ctx.r3.u32, count = ctx.r5.u32, rects_va = ctx.r6.u32;
   if (!IsRecordingCommandBuffer(device))
@@ -1038,69 +1043,11 @@ BANJO_RENUT_HOOK_RAW(sub_8285CC20) {  // D3DDevice_BeginTiling(device, flags, co
     width = std::max(width, u32(rect.x2));
     height = std::max(height, u32(rect.y2));
   }
-  static uint32_t logged = 0;
-  if (logged < 4) {
-    ++logged;
-    RGPU_INFO("[ffxiii2] BeginTiling: {} tiles, extent {}x{}, first ({},{})-({},{})", tiles.size(), width, height,
-              tiles.empty() ? 0 : tiles[0].x1, tiles.empty() ? 0 : tiles[0].y1, tiles.empty() ? 0 : tiles[0].x2,
-              tiles.empty() ? 0 : tiles[0].y2);
-  }
+  g_ffxiii2_tiles = tiles;
   render_thread::Queue([tiles, width, height] {
     SetTilingExtentLocked(width, height);
     SetTilesLocked(tiles.data(), u32(tiles.size()));
   });
-}
-// ffxiii2-nx (2026-11-06, the opening cutscene: Lightning's face drawn every other frame). FF issues occlusion queries
-// (D3DQuery_Issue sub_828546A0, D3DQuery_GetData sub_82854950) and draws the character's depth pre-pass and its shadow
-// casters only when the query says it is visible ([drawlog] intro_c: those draws in every other frame only; the colour
-// draws then fail the depth test). On the console the GPU answers an Issue(END) with an EVENT_WRITE_ZPD that writes the
-// sample counts into the query's struct; Renut does not run the game's ring, so nothing ever answered and the struct
-// held whatever the last CPU-side write left (D3D's own -275 "pending" marker or old counts). As the SDK's command
-// processor does (query_occlusion_fake_sample_count), an Issue(END) of an occlusion query now answers at once: the
-// counts zeroed, ZPass A and Total A = ffxiii2_renut_occlusion_samples (little-endian, as the GPU writes them).
-REXCVAR_DEFINE_BOOL(ffxiii2_renut_occlusion_results, true, "FFXIII2",
-                    "Renut only: occlusion queries are answered at Issue(END) with a fixed sample count (as the SDK's "
-                    "command processor does); off: never answered (the intro's face drawn every other frame)");
-REXCVAR_DEFINE_INT32(ffxiii2_renut_occlusion_samples, 1000, "FFXIII2",
-                     "Renut only: the sample count ffxiii2_renut_occlusion_results reports");
-BANJO_RENUT_HOOK_RAW(sub_828546A0) {  // D3DQuery_Issue(query, flags)
-  const u32 query = ctx.r3.u32, flags = ctx.r4.u32;
-  __imp__sub_828546A0(ctx, base);
-  {
-    static uint32_t calls_logged = 0;
-    const auto *qq = GuestPtr<const be_u32>(query);
-    if (calls_logged++ < 12)
-      RGPU_INFO("[ffxiii2] D3DQuery_Issue {:08X} flags {:X} type {} n {} counts {:08X} {:08X}", query, flags,
-                qq ? u32(qq[1]) : 0, qq ? u32(qq[37]) : 0, qq ? u32(qq[6]) : 0, qq ? u32(qq[7]) : 0);
-  }
-  static const bool on = REXCVAR_GET(ffxiii2_renut_occlusion_results);
-  if (!on || !(flags & 1))
-    return;
-  const auto *q = GuestPtr<const be_u32>(query);
-  if (!q || u32(q[1]) != 9)  // +4: the query type, 9 = D3DQUERYTYPE_OCCLUSION
-    return;
-  // +148: Issue(BEGIN) stores the number of sample-count structs there (1, or the tile count while tiling); the
-  // structs' addresses follow at +24; Issue(END) reads the one at +((n + 6) * 4). All of them are answered.
-  const u32 index = u32(q[37]);
-  if (index > 32)
-    return;
-  const u32 samples = u32(std::max<int32_t>(0, REXCVAR_GET(ffxiii2_renut_occlusion_samples)));
-  const u32 le = ((samples & 0xFF) << 24) | ((samples & 0xFF00) << 8) | ((samples >> 8) & 0xFF00) | (samples >> 24);
-  u32 counts_va = 0;
-  for (u32 k = 0; k <= index; ++k) {
-    counts_va = u32(q[k + 6]);
-    auto *c = counts_va ? GuestPtr<be_u32>(counts_va) : nullptr;
-    if (!c)
-      continue;
-    for (u32 i = 0; i < 8; ++i)
-      c[i] = 0;
-    c[0] = le;  // Total A
-    c[4] = le;  // ZPass A
-  }
-  static uint32_t logged = 0;
-  if (logged++ < 4)
-    RGPU_INFO("[ffxiii2] occlusion query {:08X} answered ({} samples, counts at {:08X}, index {})", query, samples,
-              counts_va, index);
 }
 
 BANJO_RENUT_HOOK_RAW(sub_8285CF90) {  // D3DDevice_EndTiling
@@ -1110,297 +1057,91 @@ BANJO_RENUT_HOOK_RAW(sub_8285CF90) {  // D3DDevice_EndTiling
   __imp__sub_8285CF90(ctx, base);
   if (IsRecordingCommandBuffer(device))
     return;
+  g_ffxiii2_tiles.clear();
   render_thread::Queue([] {
     SetTilingExtentLocked(0, 0);
     SetTilesLocked(nullptr, 0);
   });
 }
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318320, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport  // N&B sub_82269618  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82318418, D3DDevice_EndExport_hook);  // D3DDevice_EndExport  // N&B sub_822693B0  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_UNHOOKED_HOOK(sub_82309B78, D3DDevice_Present_hook);  // D3DDevice_Present  // N&B sub_82654778  // ffxiii2-nx: unhooked (out/ff_hook_map.txt)
-BANJO_RENUT_HOOK(sub_82849080, D3DDevice_SetVertexShader_hook);  // D3DDevice_SetVertexShader  // N&B sub_8222A0A8
-BANJO_RENUT_HOOK(sub_82848E78, D3DDevice_SetPixelShader_hook);  // D3DDevice_SetPixelShader  // N&B sub_82226730
 
-// FFXIII-2-Native-Switch P6 (2026-11-09): the hook-call trace (banjo_renut_select.h, FFNS_HOOK_TRACE). From the device
-// swap count ffns_diag_hook_trace_at, for ffns_diag_hook_trace_frames swaps, every call of a BANJO_RENUT_HOOK /
-// BANJO_RENUT_HOOK_RAW hook in order: swap, hook, r3-r6, the caller's LR and 8 frames of the guest call chain;
-// ffns_hook_trace.txt next to the program (its working folder). 0 = off.
-REXCVAR_DEFINE_INT32(ffns_diag_hook_trace_at, 0, "FFNS/Diag",
-                     "Diagnostic: trace Renut's hook calls with their guest call chains from this swap count (0 = off)");
-REXCVAR_DEFINE_INT32(ffns_diag_hook_trace_frames, 3, "FFNS/Diag", "Diagnostic: ffns_diag_hook_trace_at, swaps traced");
-namespace ffns_diag {
-bool g_hook_trace_on = true;
-namespace {
-std::mutex g_trace_mutex;
-std::vector<std::string> g_trace;
-bool g_trace_done = false;
-}  // namespace
-void HookCall(const char *name, PPCContext &ctx) {
-  static const int32_t at = REXCVAR_GET(ffns_diag_hook_trace_at);
-  static const int32_t frames = std::max<int32_t>(1, REXCVAR_GET(ffns_diag_hook_trace_frames));
-  if (at <= 0) {
-    g_hook_trace_on = false;
-    return;
-  }
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (swaps < u32(at))
-    return;
-  std::lock_guard lock(g_trace_mutex);
-  if (g_trace_done)
-    return;
-  if (swaps >= u32(at) + u32(frames)) {
-    g_trace_done = true;
-    g_hook_trace_on = false;
-    if (FILE *f = std::fopen("ffns_hook_trace.txt", "w")) {
-      std::fprintf(f, "# swap hook r3 r4 r5 r6 | lr chain (ffns_diag_hook_trace_at %d, %d swaps, %zu calls)\n", at,
-                   frames, g_trace.size());
-      for (const auto &l : g_trace)
-        std::fprintf(f, "%s\n", l.c_str());
-      std::fclose(f);
-    }
-    RGPU_INFO("[ffns] hook trace written: {} calls in {} swaps", g_trace.size(), frames);
-    return;
-  }
-  static const auto t0 = std::chrono::steady_clock::now();
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-  thread_local const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000;
-  std::string line = fmt::format("{} {} {:08X} {:08X} {:08X} {:08X} t{} @{} | {:08X}", swaps, name, ctx.r3.u32,
-                                 ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, tid, us, u32(ctx.lr));
-  u32 sp = ctx.r1.u32;
-  for (int depth = 0; depth < 8; ++depth) {
-    const auto *p = GuestPtr<const be_u32>(sp);
-    if (!p)
-      break;
-    const u32 up = u32(*p);
-    if (up <= sp || up - sp > 0x10000u)
-      break;
-    const auto *l = GuestPtr<const be_u32>(up - 8);
-    if (!l)
-      break;
-    line += fmt::format(" {:08X}", u32(*l));
-    if ((up & 0xFFFu) == 0)
-      break;
-    sp = up;
-  }
-  if (g_trace.size() < 200000)
-    g_trace.push_back(std::move(line));
-}
-}  // namespace ffns_diag
-
-
-// FFXIII-2-Native-Switch P6 (2026-11-09): job census (tools/build/p6_job_census_patch.py). ffns_job_census = true:
-// every job of FF's job system (sub_8290FC60: job +8 = callback) timed by thread and callback, inclusive and without
-// nested jobs; every 10 s "[jobs]" lines: per thread, then the top 30 (thread, callback) pairs, in ms per frame.
-REXCVAR_DEFINE_BOOL(ffns_job_census, false, "FFNS/Diag",
-                    "Diagnostic: time FF's jobs by thread and callback, log the totals every 10 s (renut log)");
-REXCVAR_DEFINE_INT32(ffns_job_timeline_at, 0, "FFNS/Diag",
-                     "Diagnostic: at this swap count, every job of one swap with its thread, start and end time to "
-                     "ffns_job_timeline.txt (logs/rex on the Switch; 0 = off)");
-#if REX_PLATFORM_SWITCH
-extern "C" const char *RexSwitchLogDir(void);
-#endif
-namespace ffns_jobs {
-struct Span {
-  uint32_t key, fn, links;
-  uint64_t t0, t1;
-};
-std::mutex g_tl_mutex;
-std::vector<Span> g_tl;
-std::atomic<int> g_tl_state{0};  // 0 waiting, 1 recording, 2 written
-uint64_t g_tl_start = 0;
-void Timeline(const Span &span) {
-  static const int32_t at = REXCVAR_GET(ffns_job_timeline_at);
-  if (at <= 0 || g_tl_state.load(std::memory_order_relaxed) == 2)
-    return;
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (swaps < u32(at))
-    return;
-  std::lock_guard lock(g_tl_mutex);
-  if (g_tl_state.load(std::memory_order_relaxed) == 2)
-    return;
-  if (swaps > u32(at) + 1) {
-    g_tl_state.store(2, std::memory_order_relaxed);
-#if REX_PLATFORM_SWITCH
-    const std::string path = std::string(RexSwitchLogDir()) + "ffns_job_timeline.txt";
-#else
-    const std::string path = "ffns_job_timeline.txt";
-#endif
-    if (FILE *f = std::fopen(path.c_str(), "w")) {
-      std::fprintf(f, "# swaps %d-%d: thread fn links start_us end_us (from the first job)\n", at, at + 1);
-      for (const Span &e : g_tl)
-        std::fprintf(f, "%08X %08X %04X %.1f %.1f\n", e.key, e.fn, e.links, (e.t0 - g_tl_start) / 1e3,
-                     (e.t1 - g_tl_start) / 1e3);
-      std::fclose(f);
-    }
-    RGPU_INFO("[jobs] timeline written: {} jobs", g_tl.size());
-    return;
-  }
-  if (g_tl_state.load(std::memory_order_relaxed) == 0) {
-    g_tl_state.store(1, std::memory_order_relaxed);
-    g_tl_start = span.t0;
-  }
-  g_tl.push_back(span);
-}
-struct Sum {
-  uint64_t incl = 0, excl = 0;
-  uint32_t n = 0;
-};
-std::mutex g_mutex;
-// (thread key, the job's function (job +16), the job runner's callback (job +8), the job's list links mod 40 (which of
-// the phase's five lists it came from: main, workers 1-3, any))
-std::map<std::array<uint32_t, 4>, Sum> g_sums;
-std::chrono::steady_clock::time_point g_window{};
-uint32_t g_window_swaps = 0;
-thread_local uint32_t t_key = 0;  // guest thread start address | 2, 1 for the main thread
-thread_local uint32_t t_tid = 0;  // the guest thread id (the timeline tells the workers apart)
-thread_local uint64_t t_child = 0;
-inline uint64_t NowNs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch())
-                      .count());
-}
-void Record(const std::array<uint32_t, 4> &key, uint64_t incl, uint64_t excl) {
-  std::lock_guard lock(g_mutex);
-  const auto now = std::chrono::steady_clock::now();
-  const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-  if (g_window.time_since_epoch().count() == 0) {
-    g_window = now;
-    g_window_swaps = swaps;
-  }
-  auto &s = g_sums[key];
-  s.incl += incl;
-  s.excl += excl;
-  s.n += 1;
-  if (now - g_window < std::chrono::seconds(10))
-    return;
-  const double frames = std::max<double>(1.0, double(swaps - g_window_swaps));
-  std::map<uint32_t, Sum> threads;
-  std::vector<std::pair<std::array<uint32_t, 4>, Sum>> all(g_sums.begin(), g_sums.end());
-  for (auto &kv : all) {
-    auto &t = threads[kv.first[0]];
-    t.excl += kv.second.excl;
-    t.n += kv.second.n;
-  }
-  RGPU_INFO("[jobs] {:.0f} frames: per thread (start address, 1 = main), ms of job work per frame", frames);
-  for (auto &kv : threads)
-    RGPU_INFO("[jobs]   thread {:08X}: {:7.2f} ms/frame in {:.1f} jobs/frame", kv.first, kv.second.excl / 1e6 / frames,
-              kv.second.n / frames);
-  std::sort(all.begin(), all.end(), [](auto &a, auto &b) { return a.second.excl > b.second.excl; });
-  for (size_t i = 0; i < all.size() && i < 40; ++i)
-    RGPU_INFO("[jobs]   {:08X} fn {:08X} cb {:08X} links {:04X}: excl {:6.2f} incl {:6.2f} ms/frame, {:5.1f} jobs/frame",
-              all[i].first[0], all[i].first[1], all[i].first[2], all[i].first[3], all[i].second.excl / 1e6 / frames,
-              all[i].second.incl / 1e6 / frames, all[i].second.n / frames);
-  g_sums.clear();
-  g_window = now;
-  g_window_swaps = swaps;
-}
-}  // namespace ffns_jobs
-#if KATAMARI_RENUT_HOOKS
-REX_EXTERN(__imp__sub_8290FC60);
-#if !REX_PLATFORM_SWITCH
-extern "C" bool FfnsRaceProbeOn();                               // app/src/native/ffns_race_probe_win.cpp (P7)
-extern "C" void FfnsRaceProbeJob(uint32_t fn, int begin, uint32_t r1);
-#endif
-extern "C" REX_FUNC(sub_8290FC60) {
-#if !REX_PLATFORM_SWITCH
-  static const bool probe = FfnsRaceProbeOn();
-#else
-  static const bool probe = false;
-#endif
-  static const bool on = REXCVAR_GET(ffns_job_census) || REXCVAR_GET(ffns_job_timeline_at) > 0 || probe;
-  if (!on) {
-    __imp__sub_8290FC60(ctx, base);
-    return;
-  }
-  using namespace ffns_jobs;
-  if (t_key == 0) {
-    auto *thread = rex::system::XThread::GetCurrentThread();
-    t_key = thread ? (thread->main_thread() ? 1u : (thread->creation_params()->start_address | 2u)) : 3u;
-    t_tid = thread ? thread->thread_id() : 0u;
-  }
-  const auto *job = GuestPtr<const be_u32>(ctx.r4.u32);
-  const std::array<uint32_t, 4> key = {t_key, job ? u32(job[4]) : 0u, job ? u32(job[2]) : 0u,
-                                       job ? ((u32(job[0]) % 40u) << 8 | (u32(job[1]) % 40u)) : 0u};
-  const uint64_t saved_child = t_child;
-  t_child = 0;
-  const uint64_t t0 = NowNs();
-#if !REX_PLATFORM_SWITCH
-  const uint32_t probe_r1 = ctx.r1.u32;
-  if (probe)
-    FfnsRaceProbeJob(key[1], 1, probe_r1);
-#endif
-  __imp__sub_8290FC60(ctx, base);
-#if !REX_PLATFORM_SWITCH
-  if (probe)
-    FfnsRaceProbeJob(key[1], 0, probe_r1);
-#endif
-  const uint64_t dt = NowNs() - t0;
-  const uint64_t excl = dt > t_child ? dt - t_child : 0;
-  t_child = saved_child + dt;
-  static const bool census = REXCVAR_GET(ffns_job_census);
-  if (census)
-    Record(key, dt, excl);
-  Timeline(Span{t_key == 1 ? 1u : t_tid, key[1], key[3], t0, t0 + dt});
-}
-#endif
-
-// FFXIII-2-Native-Switch P6 (2026-11-09, the user's option 3: non-exact changes allowed; item 1, shadows). FF draws its
-// two shadow maps (1024x1024, depth only) in sub_82962070, called twice a frame from sub_82962BA8 (its only call site:
-// `sub_82962070(ctx, base)`, the hookable name): the first call clears, draws (~20 casters in New Bodhum) and resolves
-// to 6D0592FC, the second (~110 casters) to 6D0594FC (the PC hook trace ffns_hook_trace.txt, swaps 7000-7002: chains
-// 8296211C <- 829634FC <- 829159AC <- the job system). ffns_shadow_far_every = N > 1 draws the second map only every
-// Nth frame: in the others the call returns at once, so its texture keeps the last frame's map. NOT exact: distant
-// shadows lag up to N-1 frames. 1 = the original.
+// FFXIII-2-Native-Switch P6 (2026-11-09, the user's choice; ported 2026-12-29). FF draws its two shadow maps (1024x1024) in
+// sub_82962070, called twice a frame from the job system: the near map (~20 casters in New Bodhum), then the far one
+// (~110). NOT exact above 1: distant shadows lag up to N-1 frames.
 REXCVAR_DEFINE_INT32(ffns_shadow_far_every, 1, "FFNS/Performance",
-                     "Shadows: draw FF's second (larger) shadow map only every this many frames (1 = every frame, "
-                     "the original; NOT pixel-identical above 1)");
-namespace {
-std::atomic<uint32_t> g_ffns_shadow_frame{~0u};
-std::atomic<uint32_t> g_ffns_shadow_calls{0};
-std::atomic<uint64_t> g_ffns_shadow_skipped{0};
-}  // namespace
-#if KATAMARI_RENUT_HOOKS
-REX_EXTERN(__imp__sub_82962070);
-extern "C" REX_FUNC(sub_82962070) {
-  const int32_t every = std::max<int32_t>(1, REXCVAR_GET(ffns_shadow_far_every));  // menu: changes while playing
+                     "Shadows: draw FF's second (larger) shadow map only every this many frames (1 = every frame, the "
+                     "original; NOT pixel-identical above 1)")
+    .range(1, 8);
+BANJO_RENUT_HOOK_RAW(sub_82962070) {
+  const u32 every = u32(std::max<int32_t>(1, REXCVAR_GET(ffns_shadow_far_every)));
   if (every > 1) {
-    const u32 swaps = g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
-    if (g_ffns_shadow_frame.exchange(swaps, std::memory_order_relaxed) != swaps)
-      g_ffns_shadow_calls.store(0, std::memory_order_relaxed);
-    const u32 index = g_ffns_shadow_calls.fetch_add(1, std::memory_order_relaxed);
-    // 2026-11-12 (the user: the characters' shadow flickers, is misplaced or disappears on the field): the map was told
-    // by the call's place in the frame (the second call since the last Swap). The calls come from the job system, not in
-    // step with the Swap, so a Swap between a frame's two calls made the NEXT frame's first call "the second": the near
-    // map (the characters' shadows) was left out for a frame. Now the far map is told by its object (r3 of the call: one
-    // object a map, sub_82962BA8): the object that is mostly the second call, and it is skipped by its own count.
-    struct Map { u32 object; u32 second, first, draws; };
+    // The calls are not in step with the Swap, so the far map is told by its object (r3), the one that is mostly the
+    // second call since a Swap, and skipped by its own count: by place in the frame the near map was left out at times
+    // and the characters' shadows flickered (2026-11-12).
+    struct Map { u32 object, second, first, draws; };
     static Map maps[4] = {};
     static std::mutex maps_mutex;
-    static std::atomic<uint64_t> near_saved{0};
-    bool skip = false;
-    {
-      std::lock_guard<std::mutex> lock(maps_mutex);
-      Map *m = nullptr;
-      for (Map &e : maps)
-        if (e.object == ctx.r3.u32 || !e.object) { m = &e; break; }
-      if (m) {
-        m->object = ctx.r3.u32;
-        if (index == 1) ++m->second; else ++m->first;
-        if (m->second + m->first > 100000) { m->second /= 2; m->first /= 2; }
-        const bool far_map = m->second + m->first >= 16 && m->second > 3 * m->first;
-        skip = far_map && (m->draws++ % u32(every)) != 0;
-        if (!far_map && index == 1 && swaps % u32(every) != 0)
-          near_saved.fetch_add(1, std::memory_order_relaxed);  // the old rule would have left this one out
-      }
+    static u32 frame = ~0u, calls = 0;
+    const std::lock_guard lock(maps_mutex);
+    const u32 swaps = ::g_ffxiii2_swap_calls.load(std::memory_order_relaxed);
+    if (frame != swaps) {
+      frame = swaps;
+      calls = 0;
     }
-    if (skip) {
-      const uint64_t n = g_ffns_shadow_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n == 1 || n % 1000 == 0)
-        RGPU_INFO("[ffns] ffns_shadow_far_every {}: far shadow map skipped {} times; other maps the old rule (second "
-                  "call of the frame) would have skipped: {}", every, n, near_saved.load(std::memory_order_relaxed));
-      return;
+    const bool is_second = calls++ == 1;
+    for (Map &m : maps) {
+      if (m.object && m.object != ctx.r3.u32)
+        continue;
+      m.object = ctx.r3.u32;
+      ++(is_second ? m.second : m.first);
+      if (m.second + m.first > 100000) {
+        m.second /= 2;
+        m.first /= 2;
+      }
+      if (m.second + m.first >= 16 && m.second > 3 * m.first && m.draws++ % every != 0)
+        return;
+      break;
     }
   }
   __imp__sub_82962070(ctx, base);
 }
-#endif
+
+namespace renut::gpu::native {  // d3d/hooks/state.cpp: the exposure's histogram counted by the GPU
+bool Ffxiii2OcclusionIssued(u32 query, u32 flags);
+void Ffxiii2OcclusionAsked(u32 query);
+}  // namespace renut::gpu::native
+// ffxiii2-nx: without real counts (renut_occlusion_real) the queries are answered at Issue(END) with a fixed one.
+REXCVAR_DEFINE_BOOL(ffxiii2_renut_occlusion_results, true, "FFXIII2",
+                    "Renut only: occlusion queries are answered at Issue(END) with a fixed sample count");
+REXCVAR_DEFINE_INT32(ffxiii2_renut_occlusion_samples, 1000, "FFXIII2",
+                     "Renut only: the sample count ffxiii2_renut_occlusion_results reports");
+BANJO_RENUT_HOOK_RAW(sub_82854950) {  // D3DQuery_GetData(query, data, size, flags)
+  ::renut::gpu::native::Ffxiii2OcclusionAsked(ctx.r3.u32);
+  __imp__sub_82854950(ctx, base);
+}
+BANJO_RENUT_HOOK_RAW(sub_828546A0) {  // D3DQuery_Issue(query, flags)
+  const u32 query = ctx.r3.u32, flags = ctx.r4.u32;
+  __imp__sub_828546A0(ctx, base);
+  if (::renut::gpu::native::Ffxiii2OcclusionIssued(query, flags))
+    return;
+  static const bool on = REXCVAR_GET(ffxiii2_renut_occlusion_results);
+  if (!on || !(flags & 1))
+    return;
+  const auto *q = GuestPtr<const be_u32>(query);
+  if (!q || u32(q[1]) != 9)  // D3DQUERYTYPE_OCCLUSION
+    return;
+  const u32 index = u32(q[37]);
+  if (index > 32)
+    return;
+  const u32 samples = u32(std::max<int32_t>(0, REXCVAR_GET(ffxiii2_renut_occlusion_samples)));
+  const u32 le = ((samples & 0xFF) << 24) | ((samples & 0xFF00) << 8) | ((samples >> 8) & 0xFF00) | (samples >> 24);
+  for (u32 k = 0; k <= index; ++k) {
+    const u32 counts_va = u32(q[k + 6]);
+    auto *c = counts_va ? GuestPtr<be_u32>(counts_va) : nullptr;
+    if (!c)
+      continue;
+    for (u32 i = 0; i < 8; ++i)
+      c[i] = 0;
+    c[0] = le;  // Total A
+    c[4] = le;  // ZPass A
+  }
+}

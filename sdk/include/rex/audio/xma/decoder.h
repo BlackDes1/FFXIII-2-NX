@@ -29,9 +29,6 @@ namespace rex::audio {
 
 struct XMA_CONTEXT_DATA;
 
-// ffxiii2-nx (2026-11-05, diagnostics): XMA register writes (0x0600-0x06FF) since the audio worker's last report.
-extern std::atomic<uint64_t> g_xma_register_writes[256];
-
 class XmaDecoder {
  public:
   explicit XmaDecoder(runtime::FunctionDispatcher* function_dispatcher);
@@ -61,6 +58,10 @@ class XmaDecoder {
 
  private:
   void WorkerThreadMain();
+  // Port 1474: WriteRegister's commands. `word`: the register's place among its ten, `value`: its contexts, a bit each.
+  void Kick(uint32_t word, uint32_t value);
+  uint32_t DecodeKicked(uint32_t word, uint32_t value, int32_t worker_mode);
+  void Lock(uint32_t word, uint32_t value);
 
   static uint32_t MMIOReadRegisterThunk(void* ppc_context, XmaDecoder* as, uint32_t addr) {
     return as->ReadRegister(addr);

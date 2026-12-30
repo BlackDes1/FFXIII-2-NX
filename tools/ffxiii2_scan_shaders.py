@@ -24,11 +24,12 @@ MAX_STREAM_OUT = 128 << 20   # inflated bytes kept per stream
 
 
 def containers(data):
-    """(offset, size) of each container in data, XenosRecomp's test."""
+    """(offset, size) of each container in data, XenosRecomp's test.
+    ffxiii2-nx (Issue #9): do not require 4-byte alignment so shaders embedded in DLC model/material files are found."""
     found = []
     at = data.find(SIG)
     while at >= 0:
-        if at % 4 == 0 and at + 36 <= len(data):
+        if at + 36 <= len(data):
             flags, vsize, psize, _fc, _ct, _dt, so, f1c, f20 = struct.unpack_from('>9I', data, at)
             size = vsize + psize
             if ((flags & 0xFFFFFF00) == 0x102A1100 and f1c == 0 and f20 == 0 and 36 < size <= len(data) - at

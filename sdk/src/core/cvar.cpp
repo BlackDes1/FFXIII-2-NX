@@ -6,7 +6,9 @@
  * @license     BSD 3-Clause License
  */
 
+#include <cstdio>  // port 193
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -14,15 +16,27 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
+#if defined(__SWITCH__)
+#include "cvar_args.h"  // port 1498: the command line without CLI11
+#else
 #include <CLI/CLI.hpp>
+#endif
 
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/logging.h>
 #include <rex/platform/env.h>
+
+#include "cvar_table.h"
 
 #include <toml++/toml.hpp>
 
@@ -46,6 +60,66 @@ std::recursive_mutex& GetRegistryMutex() {
 }
 
 // Flag registry - use functions to avoid static init order issues
+#if REX_CVAR_TABLE
+// Port 1490: filled from the records of the program (rex/cvar.h) when it is first asked for. The linker keeps every record,
+// because the section's bounds are named here.
+// Port 2181 (naughty-bear-nx, 2026-12-20): their names are said outright. This is an unnamed namespace, and GCC 15 (devkitA64 15.2) gives an
+// extern "C" variable declared in one a C++ name of its own: the linker makes no such symbol, weak makes it null, and the program had no key
+// at all, silently: every default of the toml, the menu and the hooks gone. ("nm app.elf | grep __start_rex" has to show an address.)
+extern "C" {
+extern const char __start_rex_cvars[] __asm__("__start_rex_cvars") __attribute__((weak, visibility("hidden")));
+extern const char __stop_rex_cvars[] __asm__("__stop_rex_cvars") __attribute__((weak, visibility("hidden")));
+}
+
+struct Registry {
+  std::vector<FlagEntry> storage;
+  std::unordered_map<std::string, size_t> index;
+  std::vector<std::string> twice;  // names of a second definition, not yet reported
+
+  Registry() {
+    // The order of the definitions: the source files as the linker has them, in each the order in the file (which the
+    // compiler does not promise for the records themselves).
+    std::vector<std::pair<uint64_t, const FlagDef*>> records;
+    std::unordered_map<uint32_t, uint32_t> files;
+    for (const FlagDef* d = NextFlag(__start_rex_cvars, __stop_rex_cvars); d;
+         d = NextFlag(reinterpret_cast<const char*>(d) + d->bytes, __stop_rex_cvars)) {
+      const uint32_t file = files.try_emplace(d->unit, uint32_t(files.size())).first->second;
+      records.emplace_back(uint64_t(file) << 32 | d->order, d);
+    }
+    if (records.empty())  // port 2181: never so in a program that was linked right (clock.cpp beside this has keys); no log exists yet
+      std::fputs("cvar: the program has no table of keys (section rex_cvars): every key is at nothing. The link lost it.\n", stderr);
+    rex::ColdSort(records.begin(), records.end());
+    // (The room a vector grown one by one had: a key registered later, a key binding, moved no entry before and moves none now.)
+    storage.reserve(std::bit_ceil(records.size() + 1));
+    index.reserve(records.size());
+    for (const auto& [place, d] : records) {
+      if (index.try_emplace(d->name, storage.size()).second) {
+        storage.push_back(EntryOf(*d));
+      } else {
+        twice.emplace_back(d->name);
+      }
+    }
+  }
+};
+
+Registry& GetRegistryData() {
+  static Registry registry;
+  if (!registry.twice.empty()) [[unlikely]] {
+    for (const std::string& name : std::exchange(registry.twice, {})) {
+      REXLOG_ERROR("cvar: duplicate registration of '{}'; second registration ignored", name);
+    }
+  }
+  return registry;
+}
+
+std::vector<FlagEntry>& GetRegistryStorage() {
+  return GetRegistryData().storage;
+}
+
+std::unordered_map<std::string, size_t>& GetRegistryIndex() {
+  return GetRegistryData().index;
+}
+#else
 std::vector<FlagEntry>& GetRegistryStorage() {
   static std::vector<FlagEntry> registry;
   return registry;
@@ -54,6 +128,39 @@ std::vector<FlagEntry>& GetRegistryStorage() {
 std::unordered_map<std::string, size_t>& GetRegistryIndex() {
   static std::unordered_map<std::string, size_t> index;
   return index;
+}
+#endif
+
+// Serialize a string cvar value as a TOML value. Let toml++ choose the
+// representation and do the escaping for us (it uses a literal '...' string
+// for values like Windows paths, e.g. 'X:\\Game', and a basic "..." string
+// otherwise). Writing the value raw instead would produce invalid TOML that
+// toml++ rejects on the next LoadConfig, silently discarding the whole file
+// and reverting the game to stock defaults.
+std::string FormatTomlString(std::string_view value) {
+  std::ostringstream oss;
+  toml::value v = toml::value<std::string>(std::string(value));
+  oss << v;
+  return oss.str();
+}
+
+// Format a parsed TOML scalar node back into its TOML literal form so an
+// existing config key that the cvar registry does not own can be written back
+// verbatim when saving. Returns an empty string for unsupported types.
+std::string FormatTomlNode(const toml::node& value) {
+  if (value.is_boolean()) {
+    return value.as_boolean()->get() ? "true" : "false";
+  }
+  if (value.is_integer()) {
+    return std::to_string(value.as_integer()->get());
+  }
+  if (value.is_floating_point()) {
+    return std::to_string(value.as_floating_point()->get());
+  }
+  if (value.is_string()) {
+    return FormatTomlString(value.as_string()->get());
+  }
+  return std::string();
 }
 
 // Values that arrived before their cvar was registered; runtime-loaded
@@ -94,13 +201,26 @@ bool ApplyFromSource(FlagEntry& entry, std::string_view value, Source source) {
   return true;
 }
 
+// Port 1951: the application's built-in values by key (ValueWithoutConfigFile).
+std::vector<std::pair<std::string, std::string>>& GetBuiltInStorage() {
+  static std::vector<std::pair<std::string, std::string>> values;
+  return values;
+}
+[[gnu::cold, gnu::noinline]] void NoteBuiltIn(const std::string& key, const std::string& value) { GetBuiltInStorage().emplace_back(key, value); }
+
+// Port 2164: the keys of a table no setting has under the table's name ("[input_p2]" and "foo": input_p2_foo), each with its table.
+std::vector<std::pair<std::string, std::string>>& GetTableKeysStorage() {
+  static std::vector<std::pair<std::string, std::string>> keys;
+  return keys;
+}
+
 // Recursively apply TOML values
-void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
+void ApplyTomlTable(const toml::table& table, const std::string& prefix, bool built_in = false) {
   for (const auto& [key, value] : table) {
     std::string full_key = prefix.empty() ? std::string(key) : prefix + "_" + std::string(key);
 
     if (value.is_table()) {
-      ApplyTomlTable(*value.as_table(), full_key);
+      ApplyTomlTable(*value.as_table(), full_key, built_in);
     } else {
       std::string value_str;
       if (value.is_boolean()) {
@@ -115,10 +235,12 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
         REXLOG_WARN("Config: unsupported type for key '{}'", full_key);
         continue;
       }
+      if (built_in) NoteBuiltIn(full_key, value_str);
 
       if (GetFlagInfo(full_key) == nullptr) {
         std::lock_guard lock(GetRegistryMutex());
         GetPendingValuesStorage()[full_key].config = value_str;
+        if (!prefix.empty()) GetTableKeysStorage().emplace_back(prefix, std::string(key));
         REXLOG_DEBUG("Config: '{}' deferred (cvar not yet registered)", full_key);
         continue;
       }
@@ -397,7 +519,7 @@ std::vector<std::string> ListFlags() {
   for (const auto& entry : GetRegistryStorage()) {
     result.push_back(entry.name);
   }
-  std::sort(result.begin(), result.end());
+  rex::ColdSortWhole(result.begin(), result.end());
   return result;
 }
 
@@ -409,7 +531,7 @@ std::vector<std::string> ListFlagsByCategory(std::string_view category) {
       result.push_back(entry.name);
     }
   }
-  std::sort(result.begin(), result.end());
+  rex::ColdSortWhole(result.begin(), result.end());
   return result;
 }
 
@@ -421,7 +543,7 @@ std::vector<std::string> ListFlagsByLifecycle(Lifecycle lc) {
       result.push_back(entry.name);
     }
   }
-  std::sort(result.begin(), result.end());
+  rex::ColdSortWhole(result.begin(), result.end());
   return result;
 }
 
@@ -536,19 +658,31 @@ std::vector<std::string> ListModifiedFlags() {
   return result;
 }
 
-std::string SerializeToTOML() {
+// Serialize the cvar registry to TOML. When `preserve_keys` is non-null, the
+// listed cvars are written even if they are currently at their default value.
+// SaveConfig uses this to keep keys that an external config file (for example
+// one written by the launcher) already had, so saving from the in-game menu
+// does not silently drop them.
+std::string SerializeCvars(const std::set<std::string>* preserve_keys) {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
   for (const auto& entry : GetRegistryStorage()) {
-    if (entry.getter() != entry.default_value) {
+    const bool preserved =
+        preserve_keys != nullptr && preserve_keys->count(entry.name) != 0;
+    if (entry.getter() != entry.default_value || preserved) {
+      const std::string &name = entry.name;
       if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
+        result += name + " = " + FormatTomlString(entry.getter()) + "\n";
       } else {
-        result += entry.name + " = " + entry.getter() + "\n";
+        result += name + " = " + entry.getter() + "\n";
       }
     }
   }
   return result;
+}
+
+std::string SerializeToTOML() {
+  return SerializeCvars(nullptr);
 }
 
 std::string SerializeToTOML(std::string_view category) {
@@ -557,7 +691,7 @@ std::string SerializeToTOML(std::string_view category) {
   for (const auto& entry : GetRegistryStorage()) {
     if (entry.category == category && entry.getter() != entry.default_value) {
       if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
+        result += entry.name + " = " + FormatTomlString(entry.getter()) + "\n";
       } else {
         result += entry.name + " = " + entry.getter() + "\n";
       }
@@ -581,12 +715,37 @@ void UnregisterChangeCallbacks(std::string_view name) {
 //=============================================================================
 
 std::vector<std::string> Init(int argc, char** argv) {
+#if defined(__SWITCH__)
+  // Port 1498 (host code round, 2026-12-27): cvar_args.h reads the command line as CLI11 does below, without its 210 KB.
+  std::vector<std::string> arguments;
+  for (int i = 1; i < argc; ++i) arguments.emplace_back(argv && argv[i] ? argv[i] : "");
+  std::vector<std::string> unrecognized;
+  if (!arguments.empty()) {
+    auto& entries = GetRegistryStorage();
+    args::Parsed parsed = args::Parse(arguments, [&entries](std::string_view name, bool& flag, size_t& index) {
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].name != name) continue;
+        flag = entries[i].type == FlagType::Boolean;
+        index = i;
+        return true;
+      }
+      return false;
+    });
+    if (parsed.error.empty()) {
+      parsed.error = args::Apply(
+          parsed, [&entries](size_t i) -> std::string_view { return entries[i].name; },
+          [&entries](size_t i, const std::string& value) { ApplyFromSource(entries[i], value, Source::kCommandLine); });
+    }
+    if (!parsed.error.empty()) fprintf(stderr, "cvar: CLI11  parse error: %s\n", parsed.error.c_str());
+    unrecognized = std::move(parsed.remaining);
+  }
+#else
   CLI::App app{"", ""};
   app.allow_extras();
 
-  // FFXIII-2-Native-Switch (2026-11-10, katamari-nx 1.0.1, from pacman-nx 72c28ced): only the cvars the command line
-  // names. CLI11 checks each new option against every one before it, so registering all of them cost seconds at every
-  // console start; a homebrew launch names none.
+  // pacman-nx (2026-11-03, 72c28ced): only the cvars the command line names. CLI11 checks each new option against every
+  // one before it, and each machine-made hot copy has a cvar: with 5,649 copies this loop held the console's main thread
+  // for about 90 s at every start, and a homebrew launch names none of them.
   std::unordered_set<std::string_view> named;
   for (int i = 1; i < argc; ++i) {
     if (!argv || !argv[i]) continue;
@@ -628,12 +787,14 @@ std::vector<std::string> Init(int argc, char** argv) {
     //             dont call rex logging funcs here for now.
     fprintf(stderr, "cvar: CLI11  parse error: %s\n", e.what());
   }
+  const std::vector<std::string> unrecognized = app.remaining();
+#endif
 
   // Stash unrecognized --options for cvars that register later. Supported
   // forms: --name=value, --name (true), --no-name (false); a separated
   // "--name value" pair is ambiguous with a positional, so never consumed.
   std::vector<std::string> positional;
-  for (const auto& arg : app.remaining()) {
+  for (const auto& arg : unrecognized) {
     std::string_view view(arg);
     if (!view.starts_with("--")) {
       positional.push_back(arg);
@@ -661,15 +822,28 @@ std::vector<std::string> Init(int argc, char** argv) {
 void LoadConfigString(std::string_view toml_text, std::string_view origin) {
   try {
     auto config = toml::parse(toml_text, origin);
-    ApplyTomlTable(config, "");
+    ApplyTomlTable(config, "", true);
     REXLOG_DEBUG("Loaded config from {}", origin);
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", origin, err.what());
   }
 }
 
+[[gnu::cold]] std::string ValueWithoutConfigFile(std::string_view name) {
+  const auto& built_in = GetBuiltInStorage();
+  for (auto it = built_in.rbegin(); it != built_in.rend(); ++it) {  // (the last one said counts, as at the start)
+    if (it->first == name) return it->second;
+  }
+  const FlagEntry* const entry = GetFlagInfo(name);
+  return entry ? entry->default_value : std::string();
+}
+
+namespace {
+std::string g_config_error;  // port 193: LoadConfig's last parse failure, empty when none
+}  // namespace
+
 void LoadConfig(const std::filesystem::path& config_path) {
-  if (!std::filesystem::exists(config_path)) {
+  if (rex::filesystem::Missing(config_path)) {
     REXLOG_DEBUG("Config file not found: {}", config_path.string());
     return;
   }
@@ -680,7 +854,45 @@ void LoadConfig(const std::filesystem::path& config_path) {
     REXLOG_DEBUG("Loaded config from {}", config_path.string());
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
+    // renut-ultimate (2026-11-20, port 193): TFU-nx's of 2026-11-12, as S4ep1-nx carries it
+    // (github.com/FurryLilManChild/S4ep1-nx, GPL-3.0, 0.5.1). The config loads before the log opens, so the line above
+    // was lost and a toml with one duplicate key silently applied nothing (TFU's first Switch test ran on defaults).
+    // stderr is open from the start (kept in memory with logging off, port 183, and in a crash report), and the reason
+    // is kept for the app to log again once the log is up (rex_app.cpp).
+    std::fprintf(stderr, "CONFIG NOT LOADED: %s: %s (line %u)\n", config_path.string().c_str(),
+                 std::string(err.description()).c_str(), static_cast<unsigned>(err.source().begin.line));
+    std::fflush(stderr);
+    g_config_error = config_path.string() + ": " + std::string(err.description()) + " (line " +
+                     std::to_string(err.source().begin.line) + ")";
   }
+}
+
+const std::string& LastConfigError() {
+  return g_config_error;
+}
+
+// Port 2164 (2026-12-30): the settings file's keys nothing reads, for the log's start (rex_app.cpp). A key added at the end of a file with
+// tables lands in the last one: banjo-nx's checks of two new pieces stood behind [input_p2], and two emulator runs said "verify: 0 draws, 0
+// differ". 'misplaced': those whose name is a setting's without the table's. Otherwise the rest: no setting of this build has the name (yet: a
+// plug-in's come when it is loaded). In the order of the names; empty when there are none.
+[[gnu::cold]] std::string UnreadConfigKeys(bool misplaced) {
+  std::set<std::string> said;
+  std::lock_guard lock(GetRegistryMutex());
+  std::set<std::string> behind;
+  for (const auto& [table, key] : GetTableKeysStorage()) {
+    const std::string full = table + "_" + key;
+    if (GetFlagInfo(full) != nullptr || GetFlagInfo(key) == nullptr) continue;
+    behind.insert(full);
+    if (misplaced) said.insert(key + " (behind [" + table + "])");
+  }
+  if (!misplaced) {
+    for (const auto& [name, values] : GetPendingValuesStorage())
+      if (values.config && GetFlagInfo(name) == nullptr && !behind.contains(name) && !name.starts_with("log_levels_"))  // (logging.cpp reads those)
+        said.insert(name);
+  }
+  std::string text;
+  for (const std::string& s : said) text += (text.empty() ? "" : ", ") + s;
+  return text;
 }
 
 void ApplyEnvironment() {
@@ -723,9 +935,39 @@ bool IsFinalized() {
 }
 
 void SaveConfig(const std::filesystem::path& config_path) {
-  std::string content = SerializeToTOML();
+  // Preserve keys from the existing config file so saving here does not drop
+  // cvars that are currently at their default value (for example ones written
+  // by the launcher) and does not discard keys the registry does not own.
+  std::set<std::string> preserve_keys;
+  std::vector<std::pair<std::string, std::string>> preserved_unknowns;
+  if (!rex::filesystem::Missing(config_path)) {
+    try {
+      for (const auto& [key, value] : toml::parse_file(config_path.string())) {
+        if (value.is_table()) {
+          continue;  // leave TOML sections as-is; only scalar cvars are merged
+        }
+        std::string name(key);
+        std::lock_guard lock(GetRegistryMutex());
+        preserve_keys.insert(name);
+        if (GetRegistryIndex().find(name) == GetRegistryIndex().end()) {
+          const std::string value_text = FormatTomlNode(value);
+          if (!value_text.empty()) {
+            preserved_unknowns.emplace_back(name, value_text);
+          }
+        }
+      }
+    } catch (const toml::parse_error&) {
+      // An unparseable existing config is not preserved.
+    }
+  }
+
+  std::string content = SerializeCvars(&preserve_keys);
+  for (const auto& [name, text] : preserved_unknowns) {
+    content += name + " = " + text + "\n";
+  }
+
   if (content.empty()) {
-    REXLOG_DEBUG("SaveConfig: no modified flags to save");
+    REXLOG_DEBUG("SaveConfig: no flags to save");
     return;
   }
 
@@ -757,6 +999,7 @@ void ResetAllForTesting() {
   ResetAllToDefaults();
   ClearPendingRestartFlags();
   GetPendingValuesStorage().clear();
+  GetTableKeysStorage().clear();
   g_init_done = false;
   g_finalized = false;
 }

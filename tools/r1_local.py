@@ -64,12 +64,11 @@ extern "C" volatile unsigned long long g_rex_r1_checked;
 #endif
 #endif
 '''
-# FFXIII-2-Native-Switch: fast entries are rewritten too (their name group is the plain sub_X).
-HEAD = re.compile(r'^(?:DEFINE_REX_FUNC\((?:__imp__)?|extern "C" \w+ __fast_)(\w+?)(?:\) \{|\(PPCContext& __restrict ctx, uint8_t\* base[^)]*\) \{)$')
-CALL = re.compile(r'\b(__imp__|__fast_)?([A-Za-z_]\w*)\(ctx, base(?:, [^)]*)?\)')
+HEAD = re.compile(r'^DEFINE_REX_FUNC\((?:__imp__)?(\w+)\) \{$')
+CALL = re.compile(r'\b(__imp__)?([A-Za-z_]\w*)\(ctx, base(?:, [^)]*)?\)')
 SKIP_CALLS = {'REX_PROMOTED_IS'}
 ASSIGN = re.compile(r'^\tr1l\.\w+ = ')
-TAIL = re.compile(r'(\(ctx, base(?:, [^)]*)?\);\s*return[^;]*;\s*\}?\s*$)|(^\treturn\b[^;]*;)')
+TAIL = re.compile(r'(\(ctx, base\);\s*return;\s*\}?\s*$)|(^\treturn;)')
 
 
 GUEST = set()
@@ -153,7 +152,7 @@ def main():
     ap.add_argument('--proof-assumed')
     ap.add_argument('--restore', action='store_true')
     ap.add_argument('--only', help='comma-separated function names')
-    ap.add_argument('--only-file', help='JSON list of function names (the per-function choice, tools/choice.py)')
+    ap.add_argument('--only-file', help='JSON list of function names (the per-function choice, tools/choice.py); empty: every function')
     a = ap.parse_args()
     files = sorted(f for f in os.listdir(a.gen) if re.match(r'\w+_recomp\.\d+\.cpp$', f))
     pch = [f for f in os.listdir(a.gen) if f.endswith('_pch.h')][0]

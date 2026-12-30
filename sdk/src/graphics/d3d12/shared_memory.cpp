@@ -9,7 +9,6 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -328,21 +327,6 @@ bool D3D12SharedMemory::UploadRanges(
       std::memcpy(upload_buffer_mapping,
                   memory().TranslatePhysical(upload_range_start << page_size_log2()),
                   upload_buffer_size);
-      {  // ffxiii2-nx (2026-11-04, a diagnostic): uploads touching the title screen's UI atlas (0x0D268000, 1 MB).
-        const uint32_t start = upload_range_start << page_size_log2();
-        const uint32_t end = start + uint32_t(upload_buffer_size);
-        if (start < 0x0D368000u && end > 0x0D268000u) {
-          uint64_t h = 1469598103934665603ull;
-          for (size_t i = 0; i < upload_buffer_size; ++i) h = (h ^ upload_buffer_mapping[i]) * 1099511628211ull;
-          REXGPU_INFO("[ffxiii2] shared memory upload {:08X}-{:08X} (hash {:016X})", start, end, h);
-          char name[80];
-          std::snprintf(name, sizeof(name), "logs/upload_%08X_%08X.bin", start, end);
-          if (FILE* f = std::fopen(name, "wb")) {
-            std::fwrite(upload_buffer_mapping, 1, upload_buffer_size, f);
-            std::fclose(f);
-          }
-        }
-      }
       command_list.D3DCopyBufferRegion(buffer_, upload_range_start << page_size_log2(),
                                        upload_buffer, UINT64(upload_buffer_offset),
                                        UINT64(upload_buffer_size));

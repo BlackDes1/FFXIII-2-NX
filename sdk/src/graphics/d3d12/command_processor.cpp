@@ -47,8 +47,6 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
                     "Submit command list when PM4 primary buffer ends")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(ffxiii2_emulated_skip_quad_lists, false, "FFXIII2", "Emulated GPU, a test: quad lists are not drawn");
-
 namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -2280,28 +2278,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
-  // ffxiii2-nx (2026-11-04, a diagnostic): the texture fetch constants 0 and 1 of the first quad-list draws (the
-  // title screen's glyphs), to compare with Renut's device copy.
-  if (primitive_type == xenos::PrimitiveType::kQuadList) {
-    static uint32_t ffxiii2_logged = 0;
-    if (ffxiii2_logged < 2) {
-      ++ffxiii2_logged;
-      const uint32_t* f = &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
-      for (uint32_t c = 0; c < 32; ++c) {
-        const uint32_t* w = f + c * 6;
-        if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5])
-          REXGPU_INFO("[ffxiii2] quad list draw {}: fetch constant {}: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                      ffxiii2_logged, c, w[0], w[1], w[2], w[3], w[4], w[5]);
-      }
-      REXGPU_INFO("[ffxiii2] quad list draw {}: SQ_VS_PROGRAM {:08X} SQ_PS_PROGRAM {:08X}", ffxiii2_logged,
-                  regs.values[XE_GPU_REG_SQ_VS_PROGRAM], regs.values[XE_GPU_REG_SQ_PS_PROGRAM]);
-    }
-  }
-
-  if (primitive_type == xenos::PrimitiveType::kQuadList && REXCVAR_GET(ffxiii2_emulated_skip_quad_lists)) {
-    return true;  // ffxiii2-nx (2026-11-04, a test): are the title screen's glyphs the quad-list draw here too?
-  }
-
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
     // Special copy handling.
@@ -2318,15 +2294,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
   bool memexport_used_vertex = vertex_shader->memexport_eM_written() != 0;
-  if (primitive_type == xenos::PrimitiveType::kQuadList) {  // ffxiii2-nx (2026-11-04, a diagnostic)
-    static uint32_t ffxiii2_shaders_logged = 0;
-    if (ffxiii2_shaders_logged++ < 3) {
-      const Shader* ps = active_pixel_shader();
-      REXGPU_INFO("[ffxiii2] quad list draw shaders: VS {:016X} PS {:016X}, SQ_PROGRAM_CNTL {:08X}, SQ_CONTEXT_MISC {:08X}",
-                  vertex_shader->ucode_data_hash(), ps ? ps->ucode_data_hash() : 0,
-                  regs.values[XE_GPU_REG_SQ_PROGRAM_CNTL], regs.values[XE_GPU_REG_SQ_CONTEXT_MISC]);
-    }
-  }
 
   // Pixel shader analysis.
   bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
@@ -2933,6 +2900,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!memory_->TranslatePhysical(written_address)) {
     return true;
   }
+  if (!ReadBackThisResolve(written_length)) return true;  // port 2055
 
   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
   uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);

@@ -1,98 +1,104 @@
 #!/usr/bin/env python3
-"""ffxiii2-nx (2026-11-04): the PC profile's part of the machine track (docs/optimising-functions.md, "Every opportunity":
-"Any PC profile: add what it names to localized_bulk.txt"). The same filters as tools/switch_hot_bulk.py --write --merge
-(tiny leaves, refused forms, addresses an app or SDK source mentions, threaded dispatch, already a native), applied to
-the guest functions of a PC profile (logs/pc_profile.log of banjo_pc_profile_s, read as tools/pc_hot_functions.py reads
-it), merged into the bulk list. A PC profile qualifies machine copies only, never hand-written natives.
+"""pokersmash-nx (2026-11-25): machine copies from a PC profile (docs/optimising-functions.md: "Any PC profile ... add
+what it names to localized_bulk.txt. switch_hot_bulk.py reads ARM profiles only, so this is by hand"), with
+tools/switch_hot_bulk.py's rules: no tiny leaves (at most --tiny guest instructions and no call: the generator inlines
+them), nothing under --min-instructions (40) unless it has --small-keep-samples (50) samples (behind a hook a small
+copy's callers no longer inline it), nothing an app or SDK source hooks, nothing tools/localize_native.py refuses,
+nothing already on a list. Appends "<address> <what>" lines to the bulk list (--write) or prints them.
 
-  python tools/pc_hot_bulk.py PC_PROFILE [--min-samples 20] [--write app/src/cpu/hot/localized_bulk.txt]
+  python tools/pc_hot_bulk.py PC_PROFILE [--from-report 2] [--min-samples 1] [--write app/src/cpu/hot/localized_bulk.txt]
+
+Poker Smash (2026-11-25): its PC profile's 110 sampled guest functions gave 96 copies, its wider one (--top 400) 133
+more; each batch then went through a PC verify (tools/run_pc_verify.ps1) before it was kept.
+
+renut-ultimate (the hardening on the way in): localize_native.fits() asked once per function, a list that does not
+end in a newline gets one before the appended lines, and a profile with no guest function says so.
 """
 import argparse
-import collections
 import os
 import re
+import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import localize_native as ln  # noqa: E402
 
-LINE = re.compile(r'^\s+[\d.]+%\s+\S*?(sub_[0-9A-F]{8}) x(\d+)$')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_FILES = {}
+
+
+def gen_lines(name):
+    if name not in _FILES:
+        _FILES[name] = open(os.path.join(ROOT, 'app', 'generated', name), encoding='utf-8',
+                            errors='replace').read().split('\n')
+    return _FILES[name]
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser()
     ap.add_argument('profile')
-    ap.add_argument('--min-samples', type=int, default=20, help='PC samples (1 kHz, all windows, all threads)')
+    ap.add_argument('--from-report', type=int, default=2)
+    ap.add_argument('--min-samples', type=int, default=1)
     ap.add_argument('--tiny', type=int, default=12)
-    ap.add_argument('--write', default=os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'localized_bulk.txt'))
+    ap.add_argument('--min-instructions', type=int, default=40)
+    ap.add_argument('--small-keep-samples', type=int, default=50)
+    ap.add_argument('--write')
     a = ap.parse_args()
-
-    # Per-thread blocks only (the "all threads" block at the top of each window repeats them).
-    per_func = collections.Counter()
-    in_thread = False
-    for line in open(a.profile, encoding='utf-8', errors='replace'):
-        if line.startswith('thread '):
-            in_thread = True
-            continue
-        if line.startswith('=='):
-            in_thread = False
-            continue
-        m = LINE.match(line.rstrip('\n'))
-        if m and in_thread:
-            per_func[m.group(1)] += int(m.group(2))
-
-    import localize_native as ln
-    import store_cards
-    index = ln.Index(ln.GEN)
-    listed = [e[0] for e in ln.list_entries(ln.LIST)]
-    hand = ln.hand_entries()
-    hooks = ln.Hooks(listed)
-    sizes = ln.addresses(ln.GEN)
-
-    def raw_ok(sub):
-        for _, l in index.body(sub):
-            l = store_cards.restore_text(l)
-            if 'REX_RAW_ADDR(' in l and not (ln.RAW_VECTOR_STORE.match(l) or ln.RAW_MEMSET.match(l) or
-                                             ln.RAW_LOAD.match(l)):
-                return False
-        return True
-
-    post = open(os.path.join(ROOT, 'tools', 'post_codegen.py'), encoding='utf-8').read()
-    threaded = set(re.findall(r'sub_[0-9A-F]{8}', post[post.find("tool('switch_goto.py'), '--gen', gen, '--thread'"):][:300]))
-    kept = open(a.write, encoding='utf-8').read().split('\n') if os.path.isfile(a.write) else []
-    have = {m.group(1).upper() for l in kept for m in [re.match(r'\s*([0-9A-Fa-f]{8})\b', l)] if m}
-    rows, left = [], collections.Counter()
-    for sub, n in per_func.most_common():
+    os.chdir(ROOT)
+    out = subprocess.run([sys.executable, 'tools/pc_hot_functions.py', a.profile, '--from-report', str(a.from_report),
+                          '--top', '5000', '--guest'], capture_output=True, text=True).stdout
+    samples = {}
+    for m in re.finditer(r'(sub_[0-9A-F]{8}) x(\d+)', out):
+        samples[m.group(1)] = max(samples.get(m.group(1), 0), int(m.group(2)))
+    if not samples:
+        sys.exit(f'no guest function in tools/pc_hot_functions.py\'s answer for {a.profile} (--from-report?)')
+    index = ln.Index(os.path.join('app', 'generated'))
+    hooks = ln.Hooks([])
+    listed = set()
+    for p in ('app/src/cpu/hot/localized.txt', 'app/src/cpu/hot/localized_bulk.txt', 'app/src/cpu/hot/hand.txt'):
+        for line in open(p, encoding='utf-8'):
+            m = re.match(r'\s*(?:0x)?(?:sub_)?([0-9A-Fa-f]{8})\b', line)
+            if m:
+                listed.add('sub_' + m.group(1).upper())
+    take, why_not = [], {}
+    for name, n in sorted(samples.items(), key=lambda kv: -kv[1]):
         if n < a.min_samples:
-            break
-        f = index.funcs.get(sub)
-        if sub[4:].upper() in have:
             continue
-        if f is None:
-            why = 'not a generated function'
-        elif sub in listed or sub in hand:
-            why = 'already a native'
-        elif not f['callees'] and not f['unknown'] and sizes.get(sub, (0, 4 * (a.tiny + 1)))[1] // 4 <= a.tiny:
-            why = 'tiny leaf'
-        elif hooks.replaced(sub):
-            why = 'an app or SDK source mentions it'
-        elif sub in threaded:
-            why = 'threaded dispatch (switch_goto.py)'
-        else:
-            why = ln.fits(index, hooks, sub)
-            if why == 'raw guest access' and raw_ok(sub):
-                why = None
-        if why:
-            left[why.split(':')[0][:40]] += 1
+        f = index.funcs.get(name)
+        insns = None
+        if f:  # the guest instructions: one `\t// <mnemonic>` comment each in the generated function
+            body = gen_lines(f['file'])[f['at'][0]:f['at'][1] - 1]
+            insns = sum(1 for line in body if re.match(r'^\t// [a-z]', line))
+        calls = bool(f and (f.get('callees') or f.get('unknown')))
+        reason = None
+        if name in listed:
+            reason = 'listed'
+        elif hooks.replaced(name):
+            reason = 'hooked'
+        elif (why := ln.fits(index, hooks, name)):
+            reason = why
+        elif insns is not None and insns <= a.tiny and not calls:
+            reason = 'tiny leaf'
+        elif insns is not None and insns < a.min_instructions and n < a.small_keep_samples:
+            reason = 'small'
+        if reason:
+            why_not[reason] = why_not.get(reason, 0) + 1
             continue
-        rows.append((sub, n, sizes.get(sub, (0, 0))[1] // 4, len(f['callees'])))
-    lines = [l for l in kept if l.strip()]
-    rel = os.path.relpath(a.profile, ROOT).replace('\\', '/')
-    for sub, n, ins, calls in rows:
-        lines.append(f'{sub[4:]} {n} PC samples ({rel}), {ins} instructions, {calls} direct callees')
-    open(a.write, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
-    print(f'{len(rows)} functions added to {a.write}; left out: ' +
-          ', '.join(f'{k} {v}' for k, v in left.most_common()))
+        take.append((name, n, insns))
+    lines = [f'{name[4:]} PC profile ({os.path.basename(os.path.dirname(a.profile)) or a.profile}): {n} samples, '
+             f'{insns} instructions' for name, n, insns in take]
+    print(f'{len(samples)} guest functions sampled; {len(take)} taken; left out: {why_not}')
+    if a.write:
+        try:
+            ends = open(a.write, 'rb').read()[-1:] in (b'', b'\n')
+        except OSError:
+            ends = True
+        with open(a.write, 'a', encoding='utf-8', newline='\n') as w:
+            w.write(('' if ends else '\n') + ''.join(line + '\n' for line in lines))
+    else:
+        print('\n'.join(lines))
 
 
 if __name__ == '__main__':

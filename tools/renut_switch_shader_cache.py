@@ -10,13 +10,6 @@ Output: app/out/renut_switch/shader_cache_switch.cpp and spirv_cache.zst (cmake/
 BANJO_RENUT_SHADER_CACHE_CPP). The cache is game data: never committed or distributed apart from the NRO.
 
 Usage: python tools/renut_switch_shader_cache.py [--pc app/out/pc-me]
-       python tools/renut_switch_shader_cache.py --cpp out/deko3d_shaders/shader_cache_deko3d.cpp --all
-
---cpp / --all (ffxiii2-nx 2026-11-05, the complete shader set): the table is read from the given XenosRecomp output
-(the Switch-only translation of the shader dump plus tools/ffxiii2_scan_shaders.py's containers from the game files,
-tools/switch_shaders.ps1 -Scan) instead of the PC build's, and every entry is kept, without DXIL or SPIR-V (the
-console uses the GLSL package). The PC build's table stays the dump's alone (a 20,000-shader DXIL/SPIR-V table there
-would be hundreds of MB).
        python tools/renut_switch_shader_cache.py --only <folder of shader captures> --out-dir app/out/renut_switch_dist
 
 --only (2026-10-22, the distribution build): the table of those shaders alone (the ones the game makes at runtime,
@@ -32,12 +25,28 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# Port 981 (rr6-nx's sync, 2026-12-19): the .incbin path relative to app/ (the build gives the assembler -I <app>, in
+# app/cmake/banjo_renut_gpu.cmake), so a Switch build on another machine finds the package; before, the absolute path of
+# the machine that made it (D:/...) broke a build on the second PC. RENUT_INCBIN_RELATIVE=0: absolute, as before; a path on
+# another drive than app/ stays absolute.
+def incbin_path(path, root=ROOT):
+    path = os.path.abspath(path)
+    if os.environ.get('RENUT_INCBIN_RELATIVE', '1') != '0':
+        try:
+            rel = os.path.relpath(path, os.path.join(root, 'app'))
+        except ValueError:
+            rel = None
+        if rel and not os.path.isabs(rel):
+            return rel.replace('\\', '/')
+    return path.replace('\\', '/')
+
+
 def numbers(line):
     return [int(v, 0) for v in re.findall(r'0x[0-9A-Fa-f]+|\d+', line)]
 
 
 def only_table(text, only, out_dir):
-    """The table of the shaders captured in `only`, without DXIL or SPIR-V."""
+    """The table of the shaders captured in `only` (or all when only is None), without DXIL or SPIR-V."""
     wanted = None if only is None else \
         {int(f[3:19], 16) for f in os.listdir(only) if re.fullmatch(r'(vs|ps)_[0-9A-Fa-f]{16}\.bin', f)}
     block = lambda name: re.search(name + r'\[\]\s*=\s*\{\n(.*?)\n\};', text, re.S).group(1).split('\n')
@@ -60,11 +69,8 @@ def only_table(text, only, out_dir):
         sys.exit(f'renut_switch_shader_cache: {len(wanted) - len(out_entries)} of --only are not in the PC table')
     hx = lambda v: f'0x{v:X}'
     lines = ['#include "shader_cache.h"',
-             ("// banjo-nx: the distribution build's table (tools/renut_switch_shader_cache.py --only): the shaders the game"
-              if only is not None else
-              "// ffxiii2-nx: the complete table (tools/renut_switch_shader_cache.py --cpp --all): every translated shader,"),
-             ("// makes at runtime; the installer's deko3d_glsl.bin next to the NRO has the rest."
-              if only is not None else "// no DXIL or SPIR-V (the console uses the GLSL package)."),
+             "// banjo-nx: the distribution build's table (tools/renut_switch_shader_cache.py --only): the shaders the game",
+             "// makes at runtime; the installer's deko3d_glsl.bin next to the NRO has the rest.",
              'ShaderCacheEntry g_shaderCacheEntries[] = {']
     for e in out_entries:
         lines.append(f'\t{{ {hx(e[0])}, 0, 0, 0, 0, {e[5]}, {hx(e[6])}, {hx(e[7])}, '
@@ -115,14 +121,21 @@ def main():
     m = re.search(r'const uint8_t g_compressedSpirvCache\[\]\s*=\s*\{(.*?)\};', text, re.S)
     if not m:
         sys.exit('renut_switch_shader_cache: no g_compressedSpirvCache in the PC shader cache')
-    blob = bytes(int(v) for v in m.group(1).replace('\n', '').split(',') if v.strip())
+    # renut-ultimate (2026-11-20, port 194; TFU-nx's): XenosRecomp writes the blobs to files and the source takes them
+    # with #embed (13,000 shaders as number lists made a 400 MB source); read the file it names (the PC build's own path
+    # on this machine). A list (BANJO_SHADER_CACHE_LIST=1) is read as before.
+    embed = re.search(r'#embed\s+"([^"]+)"', m.group(1))
+    if embed:
+        blob = open(embed.group(1), 'rb').read()
+    else:
+        blob = bytes(int(v) for v in m.group(1).replace('\n', '').split(',') if v.strip())
     size = re.search(r'const size_t g_spirvCacheCompressedSize\s*=\s*(\d+)', text)
     if not size or int(size.group(1)) != len(blob):
         sys.exit('renut_switch_shader_cache: the SPIR-V array and its size disagree')
     blob_path = os.path.join(out_dir, 'spirv_cache.zst')
     open(blob_path + '.tmp', 'wb').write(blob)
     os.replace(blob_path + '.tmp', blob_path)
-    incbin = blob_path.replace('\\', '/')
+    incbin = incbin_path(blob_path)
     asm = ('// banjo-nx: the compressed SPIR-V, embedded by the assembler (sha-256 ' +
            hashlib.sha256(blob).hexdigest()[:16] + ', ' + str(len(blob)) + ' bytes).\n'
            '__asm__(".section .rodata.banjo_renut_spirv,\\"a\\"\\n"\n'

@@ -9,30 +9,35 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
-#include <cctype>
 #include <string>
-#include <utility>
-#include <vector>
 
 #include <rex/cvar.h>
+#include <rex/platform.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
 
 #include "imgui.h"
+#include "renut_engine/overlays/app_imgui.h"  // renut-ultimate (port 66)
+#include "renut_engine/perf/frame_stats.h"
 #include "profiler/profiler.h"
+#if REX_PLATFORM_SWITCH
+#include "profiler/switch_cpu_profiler.h"
+extern "C" bool RexSwitchPerfStacksActive(void);
+#endif
 
 REXCVAR_DECLARE(bool, banjo_show_profiler);
-REXCVAR_DECLARE(bool, banjo_profiler_pad_toggle);           // ffxiii2-nx (2026-11-05): L3+R3 on the console
-REXCVAR_DECLARE(std::string, banjo_profiler_pad_combo);
 
 class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
  public:
   explicit ProfilerOverlayDialog(rex::ui::ImGuiDrawer* drawer) : rex::ui::ImGuiDialog(drawer) {
     rex::ui::RegisterBind("bind_profiler", "F5", "Toggle CPU/GPU profiler", [] {
       rex::cvar::SetFlagByName("banjo_show_profiler", REXCVAR_GET(banjo_show_profiler) ? "false" : "true");
-    });
+    }, rex::ui::BindOpens::kDeveloper);
   }
   ~ProfilerOverlayDialog() override { rex::ui::UnregisterBind("bind_profiler"); }
+
+  // blur-nx (2026-11-18, #27): only while the window shows (its graphs then fill from that frame on).
+  bool WantsFrame() const override { return REXCVAR_GET(banjo_show_profiler); }
 
   void OnDraw(ImGuiIO& io) override {
     using banjo::profiler::Series;
@@ -48,8 +53,8 @@ class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
     }
     index_ = (index_ + 1) % kHistory;
 
-    PadToggle();
     if (!REXCVAR_GET(banjo_show_profiler)) return;
+    if (!AppImGuiReady()) return;  // renut-ultimate (port 66)
 
     ImGui::SetNextWindowSize(ImVec2(560.0f, 0.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 580.0f, 20.0f), ImGuiCond_FirstUseEver);
@@ -91,110 +96,70 @@ class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
         ImGui::TextWrapped("%s", last_threads_.c_str());
         ImGui::TreePop();
       }
-      DrawCounters(io);
     }
     ImGui::End();
     if (!open) rex::cvar::SetFlagByName("banjo_show_profiler", "false");
+
+    // Bottom-left detailed frame pacing / vblanks / process CPU / waits panel (NFSMW-NX / LMNX style)
+    ImGui::SetNextWindowSize(ImVec2(680.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(20.0f, std::max(20.0f, io.DisplaySize.y - 315.0f)), ImGuiCond_FirstUseEver);
+    bool pacing_open = true;
+    if (ImGui::Begin("Profiler (Renut)", &pacing_open)) {
+      if (io.DeltaTime > 0.0f) pacing_age_ += io.DeltaTime;
+      if (pacing_age_ >= 0.25f) {
+        pacing_age_ = 0.0f;
+        last_pacing_ = renut::frame_stats::GetPacingSnapshot();
+      }
+      const auto& p = last_pacing_;
+      ImGui::Text("Frame pacing (last %d game frames): best %.1f ms, worst %.1f ms, median %.1f ms",
+                  p.count, p.best_ms, p.worst_ms, p.median_ms);
+      ImGui::Text("  average %.1f FPS, 1%% low %.1f FPS (average of the %d slowest), stutters (> 2x median): %d",
+                  p.avg_fps, p.low1_fps, p.low1_count, p.stutters);
+      ImGui::Text("  vblanks per frame:  1: %3d%%   2: %3d%%   3: %3d%%   4: %3d%%   5+: %3d%%",
+                  p.vblank_pct[0], p.vblank_pct[1], p.vblank_pct[2], p.vblank_pct[3], p.vblank_pct[4]);
+#if REX_PLATFORM_SWITCH
+      if (io.DeltaTime > 0.0f) cpu_age_ += io.DeltaTime;
+      if (cpu_age_ >= 1.0f || last_sys_tick_ == 0) {
+        cpu_age_ = 0.0f;
+        uint64_t now_tick;
+        __asm__ __volatile__("mrs %x0, cntpct_el0" : "=r"(now_tick));
+        const uint64_t cur_ticks = os::switch_cpu_profiler::TotalThreadTicks();
+        if (last_sys_tick_ != 0 && now_tick > last_sys_tick_ && cur_ticks >= last_cpu_ticks_) {
+          process_cpu_one_core_pct_ = double(cur_ticks - last_cpu_ticks_) * 100.0 / double(now_tick - last_sys_tick_);
+        }
+        last_sys_tick_ = now_tick;
+        last_cpu_ticks_ = cur_ticks;
+      }
+      ImGui::Text("Process CPU (all threads): %.0f%% of one core, %.0f%% of the four",
+                  process_cpu_one_core_pct_, process_cpu_one_core_pct_ / 4.0);
+#endif
+      ImGui::Separator();
+      auto row = [](const char* label, const ImVec4& col, double cur_ms, double avg_ms) {
+        ImGui::TextColored(col, "%-34s", label);
+        ImGui::SameLine();
+        ImGui::Text("%6.2f ms  (avg %6.2f ms)", cur_ms, avg_ms);
+      };
+      row("Game thread CPU (active)",   ImVec4(0.35f, 0.75f, 1.00f, 1.0f), p.cur_cpu_active_ms,  p.avg_cpu_active_ms);
+      row("Game waiting for fences",    ImVec4(0.70f, 0.55f, 1.00f, 1.0f), p.cur_wait_fence_ms,  p.avg_wait_fence_ms);
+      row("Game waiting for Swap (ahead)", ImVec4(1.00f, 0.65f, 0.25f, 1.0f), p.cur_wait_swap_ms, p.avg_wait_swap_ms);
+      row("Game waiting for display",   ImVec4(0.65f, 0.65f, 0.65f, 1.0f), p.cur_wait_display_ms, p.avg_wait_display_ms);
+      row("Game waiting for limiter",   ImVec4(0.55f, 0.55f, 0.55f, 1.0f), p.cur_wait_limiter_ms, p.avg_wait_limiter_ms);
+      row("Render thread (Renut)",      ImVec4(1.00f, 0.90f, 0.30f, 1.0f), p.cur_render_ms,      p.avg_render_ms);
+      row("GPU Frame",                  ImVec4(0.40f, 1.00f, 0.40f, 1.0f), p.cur_gpu_ms,         p.avg_gpu_ms);
+      ImGui::Separator();
+#if REX_PLATFORM_SWITCH
+      ImGui::Text("Hitches (> 45 ms): %d   |   Stack profiler (perfil_pilas.flag): %s",
+                  p.hitches_45ms, RexSwitchPerfStacksActive() ? "ON" : "off");
+#else
+      ImGui::Text("Hitches (> 45 ms): %d   |   Stack profiler (perfil_pilas.flag): n/a",
+                  p.hitches_45ms);
+#endif
+    }
+    ImGui::End();
+    if (!pacing_open) rex::cvar::SetFlagByName("banjo_show_profiler", "false");
   }
 
  private:
-  // ffxiii2-nx (2026-11-05): banjo_profiler_pad_combo held (all of its buttons down, edge-triggered) toggles the window
-  // when banjo_profiler_pad_toggle is on. ImGui gets the pad from switch_imgui_input.h on the console.
-  void PadToggle() {
-    if (!REXCVAR_GET(banjo_profiler_pad_toggle)) return;
-    const std::string combo = REXCVAR_GET(banjo_profiler_pad_combo);
-    if (combo != combo_text_) {
-      combo_text_ = combo;
-      combo_keys_.clear();
-      size_t start = 0;
-      while (start <= combo.size()) {
-        size_t end = combo.find('+', start);
-        if (end == std::string::npos) end = combo.size();
-        std::string name = combo.substr(start, end - start);
-        for (auto &ch : name) ch = char(std::toupper(static_cast<unsigned char>(ch)));
-        static const std::pair<const char *, ImGuiKey> kNames[] = {
-            {"L3", ImGuiKey_GamepadL3},          {"R3", ImGuiKey_GamepadR3},           {"L", ImGuiKey_GamepadL1},
-            {"R", ImGuiKey_GamepadR1},           {"ZL", ImGuiKey_GamepadL2},           {"ZR", ImGuiKey_GamepadR2},
-            {"PLUS", ImGuiKey_GamepadStart},     {"MINUS", ImGuiKey_GamepadBack},      {"UP", ImGuiKey_GamepadDpadUp},
-            {"DOWN", ImGuiKey_GamepadDpadDown},  {"LEFT", ImGuiKey_GamepadDpadLeft},   {"RIGHT", ImGuiKey_GamepadDpadRight},
-            {"A", ImGuiKey_GamepadFaceRight},    {"B", ImGuiKey_GamepadFaceDown},      {"X", ImGuiKey_GamepadFaceUp}};
-        for (const auto &[n, key] : kNames)
-          if (name == n) combo_keys_.push_back(key);
-        start = end + 1;
-      }
-    }
-    bool all = !combo_keys_.empty();
-    for (ImGuiKey key : combo_keys_) all = all && ImGui::IsKeyDown(key);
-    if (all && !combo_held_)
-      rex::cvar::SetFlagByName("banjo_show_profiler", REXCVAR_GET(banjo_show_profiler) ? "false" : "true");
-    combo_held_ = all;
-  }
-
-  // Counters, each marked "not measured" when this build has no source for it (nothing is estimated).
-  void DrawCounters(ImGuiIO &io) {
-    using banjo::profiler::Series;
-    // ffxiii2-nx (2026-11-05): Renut's renderer has no Application series (n/a in the window); the frame is then the
-    // Present series (the time between two presents), which the console showed at 37-40 ms in the battle.
-    const Series frame_series =
-        banjo::profiler::HasValue(Series::kApplication) ? Series::kApplication : Series::kPresent;
-    const size_t app = static_cast<size_t>(frame_series);
-    int over45 = 0, over100 = 0;
-    for (float v : history_[app]) {
-      over45 += v > 45.0f;
-      over100 += v > 100.0f;
-    }
-    ImGui::Separator();
-    ImGui::Text("Stutter: %d of the last %zu frames over 45 ms, %d over 100 ms", over45, kHistoryCount, over100);
-    const banjo::profiler::ExtraCounters c = banjo::profiler::GetExtraCounters();
-    if (c.memory_known)
-      ImGui::Text("Memory: %llu / %llu MB used by the process", (unsigned long long)c.memory_used_mb,
-                  (unsigned long long)c.memory_total_mb);
-    else
-      ImGui::TextDisabled("Memory: not measured on this platform");
-    if (c.renderer_known) {
-      if (io.DeltaTime > 0.0f) counters_age_ += io.DeltaTime;
-      if (counters_age_ >= 1.0f || !counters_prev_.renderer_known) {
-        const float dt = counters_prev_.renderer_known ? counters_age_ : 0.0f;
-        if (dt > 0.0f) {
-          draws_per_s_ = double(c.draws - counters_prev_.draws) / dt;
-          compiles_per_s_ = double(c.shader_compiles - counters_prev_.shader_compiles) / dt;
-          uploads_per_s_ = double(c.texture_uploads - counters_prev_.texture_uploads) / dt;
-        }
-        counters_prev_ = c;
-        counters_age_ = 0.0f;
-      }
-      const double fps = banjo::profiler::HasValue(frame_series) && Average(app) > 0.0 ? 1000.0 / Average(app) : 0.0;
-      ImGui::Text("Draw calls: %.0f/s (%.0f a frame)", draws_per_s_, fps > 0.0 ? draws_per_s_ / fps : 0.0);
-      ImGui::Text("Shader compiles: %llu (%.1f/s now, avg %.0f ms, %llu failed); DKSH cache %llu hits, %llu added",
-                  (unsigned long long)c.shader_compiles, compiles_per_s_, c.shader_compile_avg_ms,
-                  (unsigned long long)c.shader_compile_failures, (unsigned long long)c.cache_hits,
-                  (unsigned long long)c.cache_added);
-      ImGui::Text("GPU memory: images %llu MB, buffers %llu MB; texture uploads %.0f/s",
-                  (unsigned long long)c.image_mb, (unsigned long long)c.buffer_mb, uploads_per_s_);
-    } else {
-      ImGui::TextDisabled("Draw calls, shader compiles, GPU memory: not measured by this renderer");
-    }
-    // ffxiii2-nx (2026-11-07): dynamic resolution (banjo_renut_dynamic_resolution).
-    if (c.dynamic_resolution_known) {
-      const uint64_t all = c.dynamic_frames_at[0] + c.dynamic_frames_at[1] + c.dynamic_frames_at[2];
-      const auto pct = [&](int i) { return all ? 100.0 * double(c.dynamic_frames_at[i]) / double(all) : 0.0; };
-      ImGui::Text("Render height: %u of 720 (dynamic: GPU %.1f ms a frame, budget %.1f; %llu changes)",
-                  c.render_height, c.dynamic_gpu_avg_ms, c.dynamic_budget_ms, (unsigned long long)c.dynamic_changes);
-      ImGui::Text("Frames at %u / %u / %u lines: %.0f / %.0f / %.0f %%", c.dynamic_heights[0], c.dynamic_heights[1],
-                  c.dynamic_heights[2], pct(0), pct(1), pct(2));
-    } else {
-      ImGui::TextDisabled("Render height: 720 (dynamic resolution off)");
-    }
-    ImGui::TextDisabled("Allocations, asset loading: not measured (see logs/rex/rex_profile.log)");
-  }
-
-  std::string combo_text_;
-  std::vector<ImGuiKey> combo_keys_;
-  bool combo_held_ = false;
-  banjo::profiler::ExtraCounters counters_prev_{};
-  float counters_age_ = 0.0f;
-  double draws_per_s_ = 0.0, compiles_per_s_ = 0.0, uploads_per_s_ = 0.0;
-
   static constexpr size_t kSeriesCount = static_cast<size_t>(banjo::profiler::Series::kCount);
   static constexpr size_t kHistoryCount = 256;
 
@@ -247,13 +212,12 @@ class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
     for (size_t s = 0; s < kSeriesCount; ++s) {
       if (!banjo::profiler::HasValue(static_cast<banjo::profiler::Series>(s))) continue;
       const ImU32 col = ImGui::ColorConvertFloat4ToU32(Color(s));
-      ImVec2 prev{};
+      ImVec2 pts[kHistoryCount];
       for (size_t i = 0; i < kHistoryCount; ++i) {
         const float v = std::min(history_[s][(index_ + i) % kHistoryCount], top);
-        const ImVec2 pt(p0.x + size.x * float(i) / float(kHistoryCount - 1), p1.y - (v / top) * size.y);
-        if (i) dl->AddLine(prev, pt, col, 1.5f);
-        prev = pt;
+        pts[i] = ImVec2(p0.x + size.x * float(i) / float(kHistoryCount - 1), p1.y - (v / top) * size.y);
       }
+      dl->AddPolyline(pts, int(kHistoryCount), col, 0, 1.5f);
     }
     ImGui::Dummy(size);
   }
@@ -262,4 +226,10 @@ class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
   size_t index_ = 0;
   std::string last_threads_;
   float threads_age_ = 0.0f;
+  float cpu_age_ = 0.0f;
+  float pacing_age_ = 1.0f;
+  renut::frame_stats::PacingSnapshot last_pacing_{};
+  uint64_t last_sys_tick_ = 0;
+  uint64_t last_cpu_ticks_ = 0;
+  double process_cpu_one_core_pct_ = 0.0;
 };
