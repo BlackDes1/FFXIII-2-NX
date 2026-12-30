@@ -22,7 +22,7 @@ mkdir -p "$OUT" "$W"
 OUT="$(cd "$OUT" && pwd)"
 LINK=(); [ -n "$MAC" ] || LINK=(-DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc")
 
-cfg() { cmake -S "$1" -B "$W/$2" -G Ninja -DCMAKE_BUILD_TYPE=Release ${LINK[@]+"${LINK[@]}"} "${@:3}"; }
+cfg() { cmake -S "$1" -B "$W/$2" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ${LINK[@]+"${LINK[@]}"} "${@:3}"; }
 clone() {  # url commit folder
     [ -d "$3/.git" ] || git init -q "$3"
     git -C "$3" fetch -q --depth 1 "$1" "$2" && git -C "$3" checkout -q FETCH_HEAD
@@ -44,9 +44,10 @@ cmake --build "$W/spirv-cross" --target spirv-cross
 cp "$W/spirv-cross/spirv-cross" "$OUT/"
 
 echo "== glslangValidator"
-cfg "$ROOT/sdk/thirdparty/glslang" glslang -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DENABLE_GLSLANG_BINARIES=ON
-cmake --build "$W/glslang" --target glslang-standalone
-cp "$W/glslang/StandAlone/glslang" "$OUT/glslangValidator"
+cfg "$ROOT/sdk/thirdparty/glslang" glslang -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DENABLE_GLSLANG_BINARIES=ON \
+    -DENABLE_HLSL=OFF -DGLSLANG_ENABLE_INSTALL=OFF
+cmake --build "$W/glslang" --target glslangValidator
+cp "$W/glslang/StandAlone/glslangValidator" "$OUT/"
 
 echo "== XenosRecomp"
 clone https://github.com/renderbag/dxc-bin.git $DXC_BIN "$W/dxc-bin"
