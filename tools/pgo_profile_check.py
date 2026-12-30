@@ -70,7 +70,8 @@ def main():
                                  text=True).stdout.strip().split('\n')[-1]
         if '-fprofile-use' not in command:
             sys.exit('%s is no BANJO_PGO=use build' % build)
-        with tempfile.TemporaryDirectory() as work:
+        # FFXIII-2: beside the build folder, so that tools/relative_compile.py gives the sources the same relative paths
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(build)) as work:
             os.makedirs(os.path.join(work, os.path.dirname(obj[0])), exist_ok=True)
             r = subprocess.run(checked(command, work), cwd=work, capture_output=True, text=True)
             made = os.path.isfile(os.path.join(work, obj[0]))
