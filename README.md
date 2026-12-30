@@ -22,8 +22,9 @@ Direct3D calls are drawn on the Switch GPU's own API, deko3d, by reNut's Direct3
 
 ## New in 1.2
 
-- **Faster:** New Bodhum on a Switch in handheld mode at the stock clocks: 25-27 fps (version 1.1.1: 25.0). And every build is that fast now:
-  the speed profile only fitted builds made in the folder it was recorded in, so builds elsewhere lost most of it without a word.
+- **Speed:** every build runs at full speed now. The speed profile only fitted builds made in the folder it was recorded in, so builds
+  elsewhere lost most of it without a word. New Bodhum on a Switch in handheld mode at the stock clocks: 25-26 fps on average (1.1.1, built
+  with a fitting profile: 25.0); the beach fight: 29 fps.
 - **Picture:** characters too bright and a blurry picture (the scene's depth was read wrongly), shadows that vanished.
 - **No freeze after closing the game**, and no network loss after a quarter of an hour of play.
 - **DLC costumes and weapons that were invisible** ([#9](https://github.com/BlackDes1/FFXIII-2-NX/issues/9)): their shaders are found in every kind of package now.

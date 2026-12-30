@@ -165,3 +165,6 @@ every character whole; no draw without a shader in the log. A shader that is not
 **Linux and macOS:** `build_switch.sh`, `tools/gh/build_switch.py`; their tools by `tools/gh/build_host_tools.sh`. Tested: Linux x64 from the game
 files to an NRO that starts on the console; on macOS (both kinds) the tools, devkitPro and the code generator with an executable of our own
 (`tools/tests/tiny_xex.py`), not a whole build with the game.
+
+**The new profile, measured** (S1b, 1020 MHz, builds in turn): new 25.2, before 26.2, new 25.9 fps: the same within the spread between runs. The beach
+fight 29.4 fps. `tools/pgo_profile_check.py`: 0 functions without a profile.
