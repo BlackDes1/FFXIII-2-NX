@@ -182,12 +182,26 @@ REXCVAR_DEFINE_BOOL(banjo_cpu_guest_cas_no_barrier, true, "Banjo/Enhancements",
                     "rex/thread/atomic.h) without the legacy builtin's trailing `dmb ish` on the A57; false puts the "
                     "barrier back at run time")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// blur-nx (2026-11-16, the 15 ms batch: docs/cpu-15ms-batch-1116.md): the generated code's guest compare-and-swap as
+// relaxed exclusives (#163) and its lwsync / eieio as `dmb ishld` + `dmb ishst` / `dmb ishst` (#164 / #165), each exact
+// with respect to the 360's memory model (lwarx / stwcx. order nothing there; lwsync does not order a store before a
+// later load; eieio orders stores). false gives the old form back (AArch64 only; the PC's x86 forms do not change).
+REXCVAR_DEFINE_BOOL(blur_guest_cas_relaxed, true, "Banjo/Enhancements",
+                    "The game's compare-and-swap as relaxed exclusives (ldxr / stxr), as the 360's lwarx / stwcx.; "
+                    "false: the sequentially consistent loop (ldaxr / stlxr) as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_guest_fences_split, true, "Banjo/Enhancements",
+                    "The game's lwsync as dmb ishld + dmb ishst and eieio as dmb ishst (the PowerPC orderings); "
+                    "false: a full dmb ish for both, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // The SDK's two keys of those rounds are read and set by name: on the PC they live in the runtime DLL, whose
 // storage the app cannot link to. kernel_critsec_pcr_owner (xboxkrnl_rtl.cpp): a critical section's owner from the
 // PCR, no thread lookup. thread_signal_skip_idle (threading_posix.cpp, Switch only): no notify when nobody is blocked.
 static bool SdkKeyOn(const char* name) { return rex::cvar::GetFlagByName(name) == "true"; }
 #if defined(__aarch64__)
 extern "C" unsigned char g_rex_atomic_legacy_barrier;  // sdk/src/core/atomic_posix.cpp
+extern "C" unsigned char g_rex_guest_cas_seq_cst;      // the same file (blur-nx, 2026-11-16)
+extern "C" unsigned char g_rex_guest_fence_full;
 #endif
 
 // Non-CPU: the handheld GPU profile (from sa2-nx's sa2_gpu_boost; renut_app.h calls it once before setup). Asks the
@@ -195,8 +209,6 @@ extern "C" unsigned char g_rex_atomic_legacy_barrier;  // sdk/src/core/atomic_po
 // as UnleashedRecomp-NX, MarathonRecomp-NX and masseffect-nx do) through the SDK's switch_apm.cpp, which checks the real
 // clocks for 1.5 s and reverts if the memory clock moved. Docked: nothing is requested. Exact: a clock, not a setting
 // (the same frames, sooner). Risk: more power draw in handheld mode.
-// FFXIII-2-Native-Switch (2026-11-10, the user: an overclock toggle without sys-clk, CPU at most 1428 MHz): read by
-// name once a second by the SDK (switch_perf.cpp -> switch_apm.cpp, clkrst). The options menu's "CPU clock" line.
 REXCVAR_DEFINE_INT32(ffns_cpu_mhz, 0, "FFNS/Performance",
                      "Switch: the CPU clock in MHz, set by the game itself (clkrst, no sys-clk) and re-applied every "
                      "second; 0 = the console's own (1020). 1224, 1428, 1581 or 1785 = an overclock (more power and heat). "
@@ -221,21 +233,83 @@ REXCVAR_DEFINE_BOOL(switch_profile_stacks, false, "Banjo/Enhancements",
                     "Switch: the SDK's sampling profiler records every thread's pc (logs/rex/rex_profile.log), as an "
                     "empty logs/rex/stacks_profile.flag does. On in the A/B and profile configs")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// ffxiii2-nx (2026-11-08, k258, the user's request "B"): read by name by the SDK's report thread
-// (sdk/src/ui/switch_perf.cpp, ApplyExclusiveCore). The same work, another placement.
-REXCVAR_DEFINE_INT32(switch_exclusive_core, -1, "Banjo/Threads",
-                     "Switch: once the hottest guest thread (FFXIII-2's Main Thread) uses more than 60 % of a core, it "
-                     "runs alone on core K (0-2) and every other thread loses K from its mask. -1 off; 10+K: light "
-                     "guest threads (under 35 %) may still use K; 20+K: also the second-hottest guest thread at 0x2B")
-    .range(-1, 32)
+// blur-nx (2026-11-16, the 15 ms batch): the sampler's interval in ms (read by name too). Each sample pauses one game
+// thread from a thread above all of them; 5 ms keeps ~24,000 samples in a two-minute race window for the CPU tables
+// at a fifth of the pauses.
+REXCVAR_DEFINE_INT32(switch_profile_stacks_ms, 1, "Banjo/Enhancements",
+                     "Switch: the SDK sampler's interval in milliseconds (1-100; each sample pauses one game thread)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-12-14, game-code batch 6): read by name by the SDK's sampler too.
+REXCVAR_DEFINE_STRING(switch_profile_stacks_thread, "", "Banjo/Enhancements",
+                      "Switch: the SDK sampler takes every sample from the threads whose name starts with this (\"Main\"); "
+                      "empty: from all in turn. A diagnostic")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-11-27, loads batch M1: L30 with L28, L48, L78): read by name by the SDK's sampler too.
+REXCVAR_DEFINE_BOOL(switch_profile_addresses, false, "Banjo/Enhancements",
+                    "Switch: with switch_profile_stacks, each sample at a load or store also records the address it "
+                    "accesses (the instruction decoded, its registers from the paused thread): rex_profile.log's "
+                    "'addresses' section, by guest view and host region, a diagnostic")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1157 (2026-12-26): the SDK reads these two by name as well (port 792's interval; kanelynch-nx's census in
+// exception_handler_switch.cpp, spongebob-nx's finding), and nothing defined them, so they could not be set.
+REXCVAR_DEFINE_BOOL(switch_profile_exact_interval, true, "Banjo/Enhancements",
+                    "Switch: rex_profile.log's report covers the time since the counters were last read. false: since the "
+                    "end of the last report, as before port 792 (its rates then read up to ~12 % high)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(switch_read_fault_census, false, "Banjo/Enhancements",
+                    "Switch: rex_profile.log also names the guest pages read through the fault handler's emulation most "
+                    "often, the code that read them, and how many of those reads removed a watch; a diagnostic")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// blur-nx (2026-11-17, the Renut audit's #29): read by name by the SDK's profiler thread (switch_perf.cpp).
+REXCVAR_DEFINE_BOOL(switch_perf_count_calls, true, "Banjo/Enhancements",
+                    "Switch: the wrapped libnx calls (kicks, GPU mappings, cache cleans, yields and sleeps) counted for "
+                    "the 10 s report's libnx line, a clock read and two atomics each. false skips that (a shipping "
+                    "config that reads no reports)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(switch_overlay_sliding_fps, true, "Banjo/Enhancements",
+                    "Switch, port 1243 (from nfsmw-nx): the FPS a console overlay (Status Monitor) shows are the presents of the last "
+                    "second, renewed at each pass of the profiler's thread, the same in both its rows. false: once a second, and an "
+                    "average of ten single present intervals, which jumps when presents come in bursts")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2180 (naughty-bear-nx 4680d612): read by name by switch_perf.cpp (rex/ui/overlay_frames.h).
+REXCVAR_DEFINE_BOOL(switch_overlay_shown_frames, true, "Banjo/Enhancements",
+                    "Switch: with frame generation on, the FPS a console overlay (Status Monitor) shows are the frames put on the display, as the "
+                    "game's own counter says; without it nothing changes. false: the game's frames alone, half of them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1249 (nfsmw-nx, StevensND): read by name by switch_perf.cpp's StreamCoreStep.
+REXCVAR_DEFINE_INT32(switch_stream_free_core3, 1, "Banjo/Enhancements",
+                     "Switch: a heavy game thread on the fourth core runs on the other three while a capture tool is attached to the "
+                     "game (Switch Frame Tap works on that core). 1: only while one is; 2: always; 0: never. Nothing without such a thread")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 758 (NFSMW-Renut, StevensND): read by name by the SDK's overlay thread (switch_perf.cpp, OverlayMain).
+REXCVAR_DEFINE_BOOL(switch_overlay_own_thread, false, "Banjo/Enhancements",
+                    "Switch: Status Monitor's frame rate published by a thread of its own, not by the profiler's, which "
+                    "writes a report every 10 s at the lowest priority (the number can freeze for seconds in heavy scenes). "
+                    "Turn it on together with a NAME=0xF@3 in switch_thread_cores. false: the profiler's, as ever")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(switch_overlay_core_gap_ms, 20, "Banjo/Enhancements",
+                     "Switch: with a heavy game thread on the fourth core (a port's RexSwitchShareSystemCore), it runs on "
+                     "the other cores for this many milliseconds every 500, so that Status Monitor's own thread, which "
+                     "only runs there, gets a turn. 0: never. Nothing without such a thread and switch_overlay_own_thread")
+    .range(0, 100)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // The native copies of hot game functions (src/cpu/banjo_hot_guest.cpp, from sa2-nx): one key per function
 // (banjo_cpu_native_<function>, CPU group), defined by the list tools/localize_native.py writes. Calls `row` for each.
+namespace banjo::hand {
+void FixedKeysCheck();  // port 1291, banjo_hot_guest.cpp
+}
 namespace banjo::hot {
 void ForEachKey(void (*row)(void* user, const char* key, bool own), void* user);
 }  // namespace banjo::hot
 
+#if defined(RENUT_RESET_GUARD)
+namespace rex::reset_guard {
+void ReadKeys();  // cpu/banjo_hot_guest.cpp
+}
+#endif
 namespace banjo {
 
 namespace {
@@ -291,8 +365,18 @@ void ApplyMasterSwitches() {
 #if defined(__aarch64__)
   // banjo_cpu_guest_cas_no_barrier: off puts the legacy `dmb ish` back after every compare-and-swap.
   g_rex_atomic_legacy_barrier = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(banjo_cpu_guest_cas_no_barrier)) ? 0 : 1;
+  // blur-nx (2026-11-16): the relaxed compare-and-swap and the split fences (the keys above).
+  g_rex_guest_cas_seq_cst = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(blur_guest_cas_relaxed)) ? 0 : 1;
+  g_rex_guest_fence_full = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(blur_guest_fences_split)) ? 0 : 1;
 #endif
+#if defined(RENUT_RESET_GUARD)
+  rex::reset_guard::ReadKeys();
+#endif
+  hand::FixedKeysCheck();  // port 1291
   CodegenChecksInit();
+#if defined(REX_STACK_RANGE_CHECK)
+  LateFormsTell();  // RENUT_LATE_FORMS_CHECK's test builds: how many it compared, every 30 s
+#endif
   if (REXCVAR_GET(banjo_cpu_enhancements)) {
     return;
   }
@@ -513,6 +597,7 @@ void LogEnhancements() {
               REXCVAR_GET(masseffect_gpu_marks_categories) ? "on" : "off");
   // Every helper that has a form for one processor only, against plain C++ references (banjo_forms_selfcheck.cpp).
   FormsSelfCheck();
+  BlurMicrobench();
 }
 
 }  // namespace banjo

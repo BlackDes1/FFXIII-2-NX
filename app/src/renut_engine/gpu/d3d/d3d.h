@@ -12,6 +12,9 @@
 
 #include <rex/types.h>
 
+#include "renut_engine/gpu/d3d/early_xdk_rule.h"  // port 1107
+#include "renut_engine/gpu/d3d/late_xdk_rule.h"   // port 1273
+
 namespace renut::gpu::d3d {
 
 // ---------------------------------------------------------------------------
@@ -58,7 +61,7 @@ struct TextureFetchConstant {
 static_assert(sizeof(TextureFetchConstant) == 24);
 
 // A texture header holds the CPU addresses of its base and mip data; the
-// GPU address is what D3DDevice_SetTexture (0x8222F410) writes into the
+// GPU address is what D3DDevice_SetTexture (0x821FE558) writes into the
 // device's fetch constant: the low 29 bits, plus 4 KB for the 0xE0000000
 // (4 KB page) physical view, which starts at physical 0x1000.
 constexpr u32 CpuToGpuAddress(u32 cpu_address) {
@@ -215,7 +218,7 @@ static_assert(sizeof(ControlPacket) == 48);
 
 // Public D3DDevice (0x2B00 bytes in N&B's XDK) followed by the CDevice-private
 // tail of the 0x5E00-byte allocation Direct3D_CreateDevice makes.
-constexpr u32 kDeviceAllocSize = 0x6080;
+constexpr u32 kDeviceAllocSize = 0x6080;  // ffxiii2-nx (XDK 2.0.20871)
 constexpr u32 kDeviceAlignment = 0x80;
 
 struct Device {
@@ -260,18 +263,39 @@ static_assert(offsetof(Device, m_ValuesPacket) == 0x28CC);
 static_assert(offsetof(Device, m_ProgramPacket) == 0x2920);
 static_assert(offsetof(Device, m_ControlPacket) == 0x2934);
 static_assert(offsetof(Device, m_TessellatorPacket) == 0x2964);
+
+// Port 1107 (burnout-nx, 2026-12-26): an early XDK (2.0.2417; early_xdk_rule.h, docs/xdk-notes.md). A port of such a game
+// changes these; with the base's values nothing below or in the hooks differs from before.
+inline constexpr bool kEarlyIndexFormats = false;  // CreateIndexBuffer's 0 / 1 are 16 / 32-bit indices
+inline constexpr bool kEarlyTextureTypes = false;  // 4 volume, 5 cube, 8 array
+// Port 1273 (MPayne3-nx, 2026-12-26): true for a game of XDK 2.0.21076 (late_xdk_rule.h, docs/xdk-notes.md): its Destroy
+// frees resource types 10, 11 and 12 too. No other XDK between was looked at: read the port's own Destroy first.
+inline constexpr bool kLateDestroyTypes = false;
+// The words the game's inlined constant setters mark: 2 and 3 there. The renderer's own setters stay with 0 and 1, and
+// its state tags then stay out of the device (Device::Dirty), or a capture would take them for constant groups.
+inline constexpr u32 kInlineVertexTagWord = 0, kInlinePixelTagWord = 1;
+static_assert(early::ConstantTagWordsOk(kInlineVertexTagWord, kInlinePixelTagWord));
+inline constexpr bool kInlineConstantTags = kInlineVertexTagWord != 0;
+// A device's dirty float-constant groups (bit 63 - group).
+[[gnu::always_inline]] inline u64 PendingVertexGroups(const Device *device) {
+  const u64 own = device->m_Pending[0];
+  return kInlineConstantTags ? own | u64(device->m_Pending[kInlineVertexTagWord]) : own;
+}
+[[gnu::always_inline]] inline u64 PendingPixelGroups(const Device *device) {
+  const u64 own = device->m_Pending[1];
+  return kInlineConstantTags ? own | u64(device->m_Pending[kInlinePixelTagWord]) : own;
+}
 static_assert(offsetof(Device, m_MiscPacket) == 0x29B8);
 static_assert(offsetof(Device, m_PointPacket) == 0x2A50);
 static_assert(offsetof(Device, m_MaxAnisotropy) == 0x2A70);
 static_assert(offsetof(Device, m_ZFilter) == 0x2A8A);
 
-// CDevice-private fields Direct3D_CreateDevice initialises (byte offsets into
-// the allocation, from its decompilation at 0x8264DF28).
+// CDevice-private fields Direct3D_CreateDevice initialises (ffxiii2-nx, XDK 2.0.20871).
 constexpr u32 kDeviceOffsetCreationThreadId = 11016;  // GetCurrentThreadId()
 constexpr u32 kDeviceOffsetIsTitleProcess = 11020;    // KeGetCurrentProcessType() == 2
 constexpr u32 kDeviceOffsetBehaviorFlags = 24392;     // Direct3D_CreateDevice arg 4
 
-// Bound objects the Set* calls store in the CDevice-private area (guest VAs).
+// Bound objects the Set* calls store in the CDevice-private area (guest VAs, XDK 2.0.20871).
 constexpr u32 kDeviceOffsetVertexDeclaration = 0x2FD0;  // SetVertexDeclaration
 constexpr u32 kDeviceOffsetIndexBuffer = 0x320C;        // SetIndices
 constexpr u32 kDeviceOffsetRenderTargets = 0x3210;      // SetRenderTarget, [4]
@@ -281,6 +305,38 @@ constexpr u32 kDeviceOffsetStreamStrides = 0x3268;      // SetStreamSource, u8[1
 constexpr u32 kDeviceOffsetTextures = 0x3278;           // SetTexture, [kTextureFetchSlots]
 constexpr u32 kDeviceOffsetPixelShader = 0x330C;        // SetPixelShader
 constexpr u32 kDeviceOffsetVertexShader = 0x3310;       // SetVertexShader
+// The vertex declaration inside the device (the one SetFVF builds; render/draw.h kDeviceOwnDeclarationBegin).
+constexpr u32 kDeviceOffsetOwnDeclaration = 0x3118;  // ffxiii2-nx (XDK 2.0.20871)
+// The private copies of the render states, with the vertex declaration's word among them.
+constexpr u32 kDeviceOffsetPrivateStates = 0x2FA4;     // ffxiii2-nx (XDK 2.0.20871)
+constexpr u32 kDeviceOffsetPrivateStatesEnd = 0x30A4;  // ffxiii2-nx (XDK 2.0.20871)
+constexpr u32 kDeviceOffsetScissorRect = 0x32FC;       // SetScissorRect's RECT
+// Private words the render thread never reads: from the first 64-byte chunk past m_MiscPacket's words to the chunk that
+// holds the vertex declaration (backend/queued.cpp DeltaChunkRead, render/draw.cpp's census).
+constexpr u32 kDeviceUnreadBegin = 0x2A80, kDeviceUnreadEnd = kDeviceOffsetVertexDeclaration & ~63u;
+static_assert(kDeviceUnreadBegin % 64 == 0 && kDeviceUnreadBegin < kDeviceUnreadEnd);
+static_assert(kDeviceOffsetPrivateStates <= kDeviceOffsetVertexDeclaration &&
+              kDeviceOffsetVertexDeclaration < kDeviceOffsetPrivateStatesEnd &&
+              kDeviceOffsetPrivateStatesEnd <= kDeviceOffsetOwnDeclaration &&
+              kDeviceOffsetOwnDeclaration < kDeviceOffsetIndexBuffer);
+static_assert(kDeviceOffsetIndexBuffer < kDeviceOffsetRenderTargets &&
+              kDeviceOffsetRenderTargets + 16 == kDeviceOffsetDepthStencil &&
+              kDeviceOffsetDepthStencil + 4 == kDeviceOffsetStreamSources &&
+              kDeviceOffsetStreamSources + 16 * 4 <= kDeviceOffsetStreamStrides &&
+              kDeviceOffsetStreamStrides + 16 <= kDeviceOffsetTextures);
+static_assert(kDeviceOffsetTextures + 4 * kTextureFetchSlots <= kDeviceOffsetScissorRect &&
+              kDeviceOffsetScissorRect + 16 <= kDeviceOffsetPixelShader &&
+              kDeviceOffsetPixelShader < kDeviceOffsetVertexShader);
+// renut-ultimate (2026-11-14, port 138; blur-nx's #55): CDevice's viewport floats (x, y, width, height), which D3D
+// clamps a clear to (katamari-nx: 0x3170->0x3160; blur-nx's XDK: 0x3218). A port at another XDK sets its own.
+constexpr u32 kDeviceOffsetViewport = 0x32E0;  // ffxiii2-nx (XDK 2.0.20871)
+static_assert(kDeviceOffsetViewport + 24 <= kDeviceOffsetScissorRect);  // port 1099 (with min and max z)
+// Port 2178: D3DRS_SCISSORTESTENABLE's word, which a clear reads out of the device's snapshot (render/draw.h). A port at another XDK sets its
+// own; d3d_native_setters.h checks that its setter writes the same word.
+constexpr u32 kDeviceOffsetScissorTestEnable = 0x3000;
+static_assert(kDeviceOffsetScissorTestEnable >= kDeviceOffsetPrivateStates && kDeviceOffsetScissorTestEnable < kDeviceOffsetPrivateStatesEnd);
+static_assert(kDeviceOffsetScissorTestEnable + 4 <= kDeviceUnreadBegin || kDeviceOffsetScissorTestEnable >= kDeviceUnreadEnd,
+              "the words the render thread never reads hold none that a clear reads");
 // In m_TessellatorPacket, which holds registers 0x2280 on: VGT_HOS_CNTL
 // (tessellation mode in bits 0-1: 0 discrete, 1 continuous, 2 adaptive) and
 // the float VGT_HOS_MAX_TESS_LEVEL / VGT_HOS_MIN_TESS_LEVEL.
@@ -288,22 +344,25 @@ constexpr u32 kDeviceOffsetTessellationControl = 0x2978;
 constexpr u32 kDeviceOffsetMaxTessellationLevel = 0x297C;
 constexpr u32 kDeviceOffsetMinTessellationLevel = 0x2980;
 // Tile predication mask of the draws that follow, ~0 for none
-// (D3DDevice_SetPredication 0x8222AA18 and SetCommandBufferPredication
-// 0x82658678). Bits 2i and 2i+1 run the commands in tile i's pass of
-// predicated tiling (Z and render).
-constexpr u32 kDeviceOffsetPredication = 0x331C;
+// (D3DDevice_SetPredication 0x821C9240 and SetCommandBufferPredication).
+// Bits 2i and 2i+1 run the commands in tile i's pass of predicated tiling (Z
+// and render).
+constexpr u32 kDeviceOffsetPredication = 0x331C;  // ffxiii2-nx (XDK 2.0.20871)
 // D3DCommandBuffer being recorded (BeginCommandBuffer sets, End clears).
-constexpr u32 kDeviceOffsetCommandBuffer = 13920;
+constexpr u32 kDeviceOffsetCommandBuffer = 13920;  // ffxiii2-nx (XDK 2.0.20871)
 // The leading part of the device the draw, clear and resolve paths read (up
 // to and including kDeviceOffsetPredication); a copy of it stands in for the
 // device when a recorded command buffer is replayed.
-constexpr u32 kDeviceSnapshotSize = 0x3320;
+constexpr u32 kDeviceSnapshotSize = 0x3320;  // ffxiii2-nx (XDK 2.0.20871)
 static_assert(kDeviceOffsetVertexShader + 4 <= kDeviceSnapshotSize);
 static_assert(kDeviceOffsetPredication + 4 <= kDeviceSnapshotSize);
 // m_pRing the inline end of BeginVertices / BeginIndexedVertices restores.
-constexpr u32 kDeviceOffsetVerticesRingEnd = 0x3614;
-// Swap bookkeeping (D3DDevice_Swap 0x82287590).
-constexpr u32 kDeviceOffsetSwapCount = 0x4248;
+constexpr u32 kDeviceOffsetVerticesRingEnd = 0x3614;  // ffxiii2-nx (XDK 2.0.20871)
+// Swap bookkeeping (D3DDevice_Swap).
+constexpr u32 kDeviceOffsetSwapCount = 0x4248;  // ffxiii2-nx (XDK 2.0.20871)
+// Vertical blank callback and count (ffxiii2-nx: device +16948 / +16952).
+constexpr u32 kDeviceOffsetVBlankCallback = 0x4234;
+constexpr u32 kDeviceOffsetVBlankCount = 0x4238;
 constexpr u32 kDeviceOffsetFenceTag = 0x2B1C;         // current fence tag
 constexpr u32 kDeviceOffsetSwapFenceTag = 0x2B30;     // fence tag at the last Swap
 constexpr u32 kDeviceOffsetPresentFenceTag = 0x3BF0;  // fence tag of the last presented frame
@@ -324,7 +383,7 @@ constexpr u32 IndexBufferEndian(u32 common) {
   return (common >> 29) & 3;
 }
 
-// D3DSURFACE after its Resource header (SetSurfaceHeader 0x82655A40).
+// D3DSURFACE after its Resource header (SetSurfaceHeader 0x8263E60C).
 struct SurfaceDesc {
   be_u32 SurfaceInfo;  // +0x18 RB_SURFACE_INFO: pitch 0-13, msaa 16-17
   be_u32 ColorInfo;    // +0x1C RB_COLOR_INFO / RB_DEPTH_INFO: EDRAM base, format at 16

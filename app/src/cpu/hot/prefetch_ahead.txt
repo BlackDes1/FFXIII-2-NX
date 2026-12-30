@@ -1,0 +1,30 @@
+
+# fnxf_xiii-2 1.0.3 (GPL-3.0, 2026-12-23): rules worth 0.02 % or more in its search over two recordings of this game.
+# Left out: the three in sub_828E2BA8 (a native here, src/ffxiii2/fnxf).
+82BD418C lines 0f 26f 90f 154f                          # lwz r10,0(r11) in sub_82BD4138: +0.44 %
+828E0C38 lines 0 32 100                                 # lwz r3,0(r31) in sub_828E0C08: +0.38 %
+82ADBD7C array 8 0 100 132 48                           # lwzx r3,r11,r29 in sub_82ADBD28: +0.27 %
+8282AB68 ahead 256                                      # lhz r11,16(r30) in sub_8282AAB0: +0.11 %
+82B1076C ahead 192                                      # lwz r27,76(r10) in sub_82B10698: +0.10 %
+828D086C ahead 64                                       # lwz r31,0(r11) in sub_828D0798: +0.09 %
+82B108D8 lines 309f 132f 222f 468f 516f                 # lwz r5,92(r1) in sub_82B10698: +0.08 %
+82BD2F40 ahead 128                                      # lwz r6,0(r29) in sub_82BD2EC0: +0.07 %
+82BD2F2C lines 0 194 268 60                             # lwz r29,8(r31) in sub_82BD2EC0: +0.05 %
+82989BBC lines 204 48 440 288f                          # lwzx r3,r29,r11 in sub_82989B88: +0.04 %
+8251B7FC lines 32f 78f                                  # lwz r4,4(r26) in sub_8251B768: +0.04 %
+829A4450 lines 68f                                      # lwzx r10,r10,r4 in sub_829A43F0: +0.04 %
+82980264 array 48 160                                   # lwzx r11,r11,r30 in sub_82980218: +0.03 %
+82BB9CCC ahead 256                                      # lwz r11,0(r29) in sub_82BB9C80: +0.03 %
+8259103C lines 244f 128f 160f                           # lwz r31,20(r30) in sub_82591018: +0.03 %
+82BB9D40 ahead 192                                      # lwz r11,0(r29) in sub_82BB9C80: +0.03 %
+82BD2F44 ahead 64                                       # lwz r9,0(r11) in sub_82BD2EC0: +0.03 %
+82BD4E3C lines 0 56 348 396 428                         # lwz r11,268(r31) in sub_82BD4DA0: +0.03 %
+82996120 ahead -64                                      # lwz r10,-4(r5) in sub_829960E0: +0.02 %
+8284BF84 ahead 128f                                     # lwz r10,24(r5) in sub_8284BF60: +0.02 %
+828AAC14 lines 80f 496f 416f 352f 754f 672f 608f        # lwz r31,64(r3) in sub_828AABF0: +0.02 %
+828862A4 ahead 64                                       # lwz r7,0(r11) in sub_82886250: +0.02 %
+82970E90 ahead 512                                      # lwz r6,16(r7) in sub_82970E68: +0.02 %
+829727E4 lines 152 304 428                              # lwz r11,28(r3) in sub_829727B8: +0.02 %
+82937E40 ahead 64                                       # lwzx r3,r11,r10 in sub_82937E38: +0.02 %
+828A4BC8 ahead 64                                       # lwz r11,0(r27) in sub_828A4BA8: +0.02 %
+828AAC50 ahead 128                                      # lhz r10,240(r31) in sub_828AABF0: +0.02 %

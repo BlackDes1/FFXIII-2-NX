@@ -13,6 +13,7 @@
 // Every entry point is cheap when its feature is off: a relaxed load or two.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -30,6 +31,10 @@ void RecordLimiterWait(double ms);  // time slept by the frame cap (Unleashed: "
 // End of one game frame, on the game's main thread: the frame time, and the frame markers of the
 // Switch CPU profiler (slow-frame reports) and stall watchdog.
 void FrameBoundary();
+// blur-nx (2026-11-18): the same at the game's Swap (renut::frame_stats::OnGameFrame), unless a Present hook gave a
+// boundary in the last second: Blur swaps without Present, so FrameBoundary never ran there (the slow-frame report
+// said "0 of 0 frames" and the stall watchdog saw no frame).
+void FrameBoundaryAtSwap(std::chrono::steady_clock::time_point now);  // (port 1691: the caller's clock)
 
 // The renderer: GPU time of the last finished frame, and host presents (Unleashed: "Present").
 void SetGpuFrameMs(double ms);
@@ -49,28 +54,12 @@ std::string RendererDevice();
 // Per-thread CPU use ("name 12.3%" entries) on the Switch; empty elsewhere.
 std::string ThreadCpuUsage();
 
-// ffxiii2-nx (2026-11-05, live Switch testing): the overlay's counters beyond the frame series. Each group has a
-// "known" flag: false means this build does not measure it, and the overlay says so instead of showing a 0.
-struct ExtraCounters {
-  bool memory_known = false;          // the process's memory (svcGetInfo on the Switch)
-  uint64_t memory_used_mb = 0, memory_total_mb = 0;
-  bool renderer_known = false;        // the deko3d back end's cumulative counters (plume::Deko3DStats)
-  uint64_t draws = 0, pipeline_binds = 0;
-  uint64_t shader_compiles = 0, shader_compile_failures = 0;
-  double shader_compile_avg_ms = 0.0;
-  uint64_t cache_hits = 0, cache_added = 0;
-  uint64_t image_mb = 0, buffer_mb = 0;
-  uint64_t texture_uploads = 0;
-  // ffxiii2-nx (2026-11-07): dynamic resolution (banjo_renut_dynamic_resolution); false when it is off.
-  bool dynamic_resolution_known = false;
-  uint32_t render_height = 720;
-  uint32_t dynamic_heights[3] = {720, 0, 0};
-  uint64_t dynamic_frames_at[3] = {};
-  uint64_t dynamic_changes = 0;
-  double dynamic_budget_ms = 0.0, dynamic_gpu_avg_ms = 0.0;
+// deadpool-nx (v1.0.2): the process's CPU use across all registered Switch threads (updated about once a second).
+struct ProcessCpuUsage {
+  bool valid = false;
+  double pct_one_core = 0.0;
+  double pct_four_cores = 0.0;
 };
-ExtraCounters GetExtraCounters();
-// The renderer registers its part (banjo_renut_deko3d.cpp); null = none.
-void SetRendererCounters(void (*fill)(ExtraCounters &out));
+ProcessCpuUsage QueryProcessCpuUsage();
 
 }  // namespace banjo::profiler

@@ -36,6 +36,28 @@ constexpr float kPack2101010_Max10 = std::bit_cast<float>(0x404001FFu);
 constexpr float kPack2101010_Min2 = std::bit_cast<float>(0x40400000u);
 constexpr float kPack2101010_Max2 = std::bit_cast<float>(0x40400003u);
 
+// renut-ultimate (2026-11-16, port 144; tw2de_nx's): the Xenon's spin-wait hints (db16cyc, or r1,r1,r1) with the
+// codegen option spin_hint_yield call this (sdk/src/system/xthread.cpp): the thread yields its core, so a spinning
+// thread lets the one it waits for run (the 360 had six hardware threads; the Switch gives a game three cores).
+extern "C" void rex_spin_hint(void);
+// Port 801 (sdk/src/core/trail.cpp): the trail ring of the threads nobody follows (half a megabyte on a megabyte; never null on the Switch).
+// Elsewhere (the PC, tools and tests, which write no trail) null, as before.
+#if defined(__SWITCH__)
+extern "C" uint32_t* rex_trail_idle_ring(void) noexcept;
+#define REX_TRAIL_IDLE_RING() rex_trail_idle_ring()
+#else
+#define REX_TRAIL_IDLE_RING() nullptr
+#endif
+// The redesign table's T14 (2026-12-17, rex/runahead.h): the run-ahead ring of the threads nobody follows (never null on the Switch).
+#ifndef REX_RUNAHEAD_IDLE_BOX
+#if defined(__SWITCH__)
+extern "C" uint64_t* rex_runahead_idle_box(void) noexcept;
+#define REX_RUNAHEAD_IDLE_BOX() rex_runahead_idle_box()
+#else
+#define REX_RUNAHEAD_IDLE_BOX() nullptr
+#endif
+#endif
+
 namespace rex::ppc {
 
 //=============================================================================
@@ -63,7 +85,36 @@ struct XERRegister {
   uint8_t so;
   uint8_t ov;
   uint8_t ca;
+#if !defined(REX_XER_THREE_BYTES)
+  // i1425: a fourth byte nobody names, so a copy of the struct is one 32-bit load and store, not a halfword and a byte. In the
+  // context it lies in the padding before `reserved`: no other field moves. REX_XER_THREE_BYTES: the old struct.
+  uint8_t unused;
+#endif
 };
+
+//=============================================================================
+// Link Register
+//=============================================================================
+
+#if !defined(REX_LR_HOST_ORDER)
+/**
+ * i1424: the link register as the guest's memory holds it (big-endian). The guest's code only moves it between here and its stack
+ * frame (mflr r12; stw r12,-8(r1) ... lwz r12,-8(r1); mtlr r12), so the two byte swaps of each move cancel. Every use by name keeps
+ * its meaning: reading gives the address, assigning takes one. Only the low 32 bits are held: a guest address has no more.
+ * An aggregate without constructors: PPCContext stays trivially copyable. REX_LR_HOST_ORDER: a plain uint64_t again.
+ */
+struct LinkRegister {
+  uint64_t raw;
+  operator uint64_t() const noexcept { return __builtin_bswap32(static_cast<uint32_t>(raw)); }
+  LinkRegister& operator=(uint64_t address) noexcept {
+    raw = __builtin_bswap32(static_cast<uint32_t>(address));
+    return *this;
+  }
+};
+static_assert(sizeof(LinkRegister) == 8);
+#else
+using LinkRegister = uint64_t;
+#endif
 
 //=============================================================================
 // Condition Register (CR) Field
@@ -244,9 +295,6 @@ struct FPSCRRegister {
 
   // Restoring the whole word would unmask every FP exception when csr is 0.
   inline void restoreGuestBits(uint32_t saved) noexcept {
-#if defined(FFNS_FPCR_FIXED)
-    saved &= ~uint32_t(FlushMask);  // FFXIII-2-Native-Switch: the flush mode stays off (FFNS_FPCR_FIXED)
-#endif
     csr = (getcsr() & ~GuestMask) | (saved & GuestMask);
 #if defined(REX_FPCR_ONE_MODE)
     csr |= FlushMask;  // CG-13
@@ -287,14 +335,6 @@ struct FPSCRRegister {
     setcsr(csr);
   }
 
-#if defined(FFNS_FPCR_FIXED)
-  // FFXIII-2-Native-Switch (2026-11-10, NOT exact, tools/build/fpcr/fpcr_fixed_patch.py): the host flush mode is never
-  // switched; it stays off (IEEE denormals) for vector and scalar float code alike, so no `msr fpcr` is written.
-  inline void enableFlushModeUnconditional() noexcept {}
-  inline void disableFlushModeUnconditional() noexcept {}
-  inline void enableFlushMode() noexcept {}
-  inline void disableFlushMode() noexcept {}
-#else
   REX_SMALL_HELPER void enableFlushModeUnconditional() noexcept {
 #if defined(REX_FPCR_ONE_MODE)
     enableFlushMode();
@@ -318,6 +358,14 @@ struct FPSCRRegister {
   }
 
   REX_SMALL_HELPER void enableFlushMode() noexcept {
+#if defined(REX_FPCR_ONE_MODE) && defined(REX_FPCR_SET_AT_START)
+    // renut-ultimate (2026-12-13, game-code idea 168; docs/game-code-ideas.md): with one mode, every thread that runs
+    // guest code sets it before its first guest instruction (InitHost in XThread::Execute and XHostThread::Execute) and no
+    // guest write of the FPSCR clears it (storeFromGuest changes the rounding bits only), so there is nothing to test.
+    // The test (ctx's word loaded, a constant, the compare and its branch) stood in front of every stretch of vector
+    // code: 0.9 G times in 24 minutes of the release build.
+    return;
+#endif
     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
       REX_FPU_CENSUS_REGION_END();
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
@@ -336,7 +384,6 @@ struct FPSCRRegister {
       setcsr(csr);
     }
   }
-#endif
 
   // tools/flush_mode_flow.py: the test of a check the control flow proved redundant (PC builds keep it).
   REX_SMALL_HELPER bool flushModeIsOn() const noexcept { return (csr & FlushMask) == FlushMask; }
@@ -348,9 +395,6 @@ struct FPSCRRegister {
 
   inline void InitHost() noexcept {
     csr = getcsr();
-#if defined(FFNS_FPCR_FIXED)
-    csr &= ~uint32_t(FlushMask);  // FFXIII-2-Native-Switch: off for good (FFNS_FPCR_FIXED)
-#endif
     REX_FPU_CENSUS_CLEAN(csr);
     Platform::InitHostExceptions(csr);
 #if defined(REX_FPCR_ONE_MODE)
@@ -373,10 +417,19 @@ using PPCFPSCRRegister = rex::ppc::FPSCRRegister;
 //=============================================================================
 
 struct alignas(0x40) PPCContext {
+#if !defined(REX_CTX_OLD_ORDER)
+  // i1424: lr, r1, r3, r4 .. in a row: what a prologue reads and an exit writes together shares an ldp / stp. r2, which no
+  // compiler-made code uses, takes lr's old place, so every field from r4 on stays where it was. REX_CTX_OLD_ORDER: as before.
+  PPCRegister r0;
+  rex::ppc::LinkRegister lr;
+  PPCRegister r1;
+  PPCRegister r3;
+#else
   PPCRegister r3;
   PPCRegister r0;
   PPCRegister r1;
   PPCRegister r2;
+#endif
   PPCRegister r4;
   PPCRegister r5;
   PPCRegister r6;
@@ -406,7 +459,11 @@ struct alignas(0x40) PPCContext {
   PPCRegister r30;
   PPCRegister r31;
 
-  uint64_t lr;
+#if !defined(REX_CTX_OLD_ORDER)
+  PPCRegister r2;
+#else
+  rex::ppc::LinkRegister lr;
+#endif
   PPCRegister ctr;
   PPCXERRegister xer;
   PPCRegister reserved;
@@ -421,6 +478,9 @@ struct alignas(0x40) PPCContext {
   PPCCRRegister cr7;
   PPCFPSCRRegister fpscr;
   uint8_t vscr_sat = 0;  // VSCR saturation flag (for vector ops)
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's): VSCR NJ as mtvscr wrote it (1 at reset), for mfvscr
+  // (codegen option extra_instructions). In the padding after vscr_sat: no field moves. The vector unit always flushes.
+  uint8_t vscr_nj = 1;
 
   /**
    * Last indirect call target address. Set by REX_CALL_INDIRECT_FUNC before
@@ -597,8 +657,17 @@ struct alignas(0x40) PPCContext {
   // (on the Switch each access is a call to __aarch64_read_tp) and no counter shared by all threads (a cache line
   // bouncing between cores on every hooked call). Not guest state: never saved, restored or compared; a context
   // copied and copied back only repeats a few counts. Zero in a new thread's context (value-initialised).
-  static constexpr size_t kHostCounters = 64;
+  static constexpr size_t kHostCounters = 80;
+  // renut-ultimate (2026-12-14, game-code batch 4, idea 256; rex/kernel/guest_block_hook.h): the wait gate's number at
+  // this thread's last full wait, and its reader stripe in the handle table.
+  static constexpr size_t kWaitGateSlot = 64, kHandleStripeSlot = 65;
   uint32_t host_counters[kHostCounters];
+  // renut-ultimate (2026-12-14, port 779; rex/trail.h): where this thread's next trail entry goes. Host scratch too.
+  // Port 801: never null: a thread nobody follows writes into the shared idle ring (sdk/src/core/trail.cpp), so the write needs no test.
+  uint32_t* trail = REX_TRAIL_IDLE_RING();
+  // The redesign table's T14 (2026-12-17, rex/runahead.h): where this thread's next run-ahead post goes (REX_PF_RUN). Never null on the
+  // Switch: a thread the helper does not follow posts into the shared idle ring.
+  uint64_t* run_box = REX_RUNAHEAD_IDLE_BOX();
 
   //--- Non-volatile register save/restore --------
   // Layout: r14-r31 (144) | f14-f31 (144) | v14-v31 (288) | v64-v127 (1024)

@@ -10,6 +10,7 @@
 /app/assets
 /app/generated/
 /app/generated_*/
+/app/generated_args/
 /sdk/out/
 # game files and anything made from them
 *.iso
@@ -26,6 +27,10 @@ shader_cache_switch.cpp
 spirv_cache.zst
 # local test settings (the FTP password lives only there)
 switch_test_config.json
+# play-through and profile data of the console
+*.stream
+vfs_index*.bin
+out_*/
 # backups and caches
 *.before_*
 __pycache__/

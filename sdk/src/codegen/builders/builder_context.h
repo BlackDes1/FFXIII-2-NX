@@ -117,6 +117,12 @@ struct BuilderContext {
   /// Get the recompiler configuration
   const RecompilerConfig& config() const;
 
+  /// renut-ultimate (2026-11-16, port 144; tw2de_nx's): exact_fp here (the option, or this function in
+  /// exact_fp_functions), and the two diagnostics (rex/codegen/config.h).
+  bool exact_fp() const;
+  bool exact_fp_log() const;
+  bool fp_origin_log() const;
+
   /// Get the function graph (single source of truth for function info)
   const FunctionGraph& graph() const;
 
@@ -239,6 +245,10 @@ struct BuilderContext {
    */
   const CallTarget* findCallTarget(uint32_t site) const;
 
+  /// The name emit_function_call() calls the target by ("__imp__XexGetProcedureAddress"); empty for one that is neither a
+  /// function nor an import.
+  std::string calleeName(const CallTarget& target) const;
+
   /**
    * @brief Emit C++ code for a function call.
    * @param address Target function address
@@ -266,6 +276,10 @@ struct BuilderContext {
   bool keepsNonVolatilesInCtx() const;
   /// A save/restore helper whose register range covers a non_volatile_as_local_keep register.
   bool helperCoversKeptRegister(const std::string& name) const;
+
+  /// Port 1047: a share_registers function with a frame of its own: its first branch, within its first 16 instructions, calls a
+  /// __save* helper. (A fragment of its owner has no such start.)
+  bool sharesButSavesItself() const;
 
   void emit_call_sharing_registers(const std::string& call, bool copyBack, const char* indent);
 

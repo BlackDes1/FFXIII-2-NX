@@ -17,7 +17,10 @@ only under that name: tools/package_switch.ps1 names the package's copy.
 """
 import argparse
 import os
-import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from toml_keys import apply  # noqa: E402
 
 HEADER = """# katamari-nx (Beautiful Katamari on the Switch, Renut's renderer on deko3d): {what}
 # Made by tools/make_katamari_tomls.py from banjo-nx's shipped renut.toml (2026-10-29). Copy over katamari.toml next to
@@ -46,10 +49,14 @@ SHIPPED = {
     # banjo-nx's PM4 renderer and its keys are not used here.
     'masseffect_renderer_native': 'false',
     'gpu_plugin': '""',
-    # No four-core NPDM (2026-11-01, the user: "let's just focus on 3 core performance"): empty, the NRO writes none.
-    # rc5 named the user's forwarder (0100080021954000) and wrote its NPDM on the first launch; deleting
-    # sdmc:/atmosphere/contents/0100080021954000/exefs/main.npdm puts that forwarder back on three cores.
-    'banjo_forwarder_program_id': '""',
+    # Four cores again (2026-11-22, the user to rr6-nx: "let ridge racer use 4 cores and the base as well"): the user's
+    # forwarder (0100080021954000, rc3/rc4's logs); the NRO writes sdmc:/atmosphere/contents/<id>/exefs/main.npdm at the
+    # first launch, the second has CPU 0-3 (port 251's command stage and warm helper need the system core). The game
+    # menu's four_core_mode removes it again. (2026-11-01 to 11-22: "" for three cores, the user's choice then.)
+    'banjo_forwarder_program_id': '"0100080021954000"',
+    # The uam compile thread on core 2 (2026-11-22, port 254; the user to rr6-nx: "Compile on core 2"): port 251's
+    # command stage and warm helper keep core 3 busy above it (an RR6 race compile there took 250-354 s).
+    'banjo_system_core_uam': 'false',
     # The XMA frame cache off (2026-10-31): in the rc4 console run it saved 0-8 % of the decoding and re-decoded
     # 10,000-23,000 frames per 10 s in bursts "to catch the codec up", which line up with the worst kick-to-data
     # delays (16-18 ms) while sounds stalled. Exact either way (the same samples).
@@ -67,8 +74,12 @@ SHIPPED = {
     # cousins (Accessory Sets A-D, Character Sets A-D, Special Accessory) are kept from the game; the stage packs stay.
     'katamari_dlc_unlock_packs': 'false  # true: also load the accessory / character / special accessory packs',
 }
+# Port 2109 (pgr3-nx, 2026-12-29: four timing runs lost): not in any of the tomls, the ones with logs and the A/B lists neither. With the first two no draw
+# is steady and there are no state objects ("switches not as usual" in the 10 s lines), so whatever is timed is not what players have. By hand, to look
+# for a fault of the picture.
 PLAY = {'banjo_renut_diag_resolve_trace': 'false', 'banjo_renut_diag_gpu_shaders': 'false',
         'banjo_renut_diag_terrain': 'false'}
+SHIPPED.update(PLAY)
 # The targets that act on Beautiful Katamari's draws (direct calls, no command-buffer recordings: the census of
 # docs/katamari-notes.md): the fast draw (25), pipelines by content (28), whole-buffer copies (22), the setters' touch
 # compare (26), merged draws (33), mesh objects (42); 1 (a Vulkan-only key) is the do-nothing control on the Switch.
@@ -112,23 +123,6 @@ CONFIGS = {
 }
 
 
-def apply(text, keys):
-    """Sets each key: in place where the base has it at the top level, else before the first [section] (banjo-nx's
-    [input_p1] / [input_p2] stay last: a key after a table header belongs to that table)."""
-    first_section = re.search(r'^\[', text, re.M)
-    top_end = first_section.start() if first_section else len(text)
-    for k, v in keys.items():
-        pat = re.compile(r'^(\s*)' + re.escape(k) + r'\s*=.*$', re.M)
-        m = pat.search(text, 0, top_end)
-        if m:
-            text = text[:m.start()] + f'{m.group(1)}{k} = {v}' + text[m.end():]
-        else:
-            text = text[:top_end].rstrip('\n') + f'\n{k} = {v}\n\n' + text[top_end:]
-        first_section = re.search(r'^\[', text, re.M)
-        top_end = first_section.start() if first_section else len(text)
-    return text
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--banjo', required=True)
@@ -138,8 +132,8 @@ def main():
     shipped = apply(base, SHIPPED)
     os.makedirs(os.path.join(a.out, 'configs'), exist_ok=True)
     outs = {
-        'renut.toml': (shipped, 'the built-in settings with logs, profiler and diagnostics on (720 lines handheld, 1080 docked)'),
-        'renut_play.toml': (apply(shipped, PLAY), 'renut.toml with the render-thread diagnostics off, for playing'),
+        'renut.toml': (shipped, 'the built-in settings with logs and the profiler on (720 lines handheld, 1080 docked)'),
+        'renut_play.toml': (apply(shipped, PLAY), 'renut.toml, for playing (the same since port 2109)'),
         'renut_ab.toml': (apply(shipped, AB), 'renut.toml with an in-run A/B list, 30 s halves, target 1 as the '
                                               'control (a Vulkan-only key: nothing on the Switch)'),
     }

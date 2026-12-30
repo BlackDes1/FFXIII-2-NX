@@ -29,13 +29,21 @@ import os
 import re
 import sys
 
+
+def gen_file(gen, suffix):
+    """renut-ultimate (2026-11-19, port 186; found by sasrt-nx's sync): the generator names its files after the project
+    (<project>_pch.h, <project>_init.cpp, <project>_recomp.N.cpp): renut_ in the base, a port's own name otherwise."""
+    for name in sorted(os.listdir(gen)):
+        m = re.fullmatch(r'(\w+)_recomp\.\d+\.cpp', name)
+        if m:
+            return os.path.join(gen, m.group(1) + '_' + suffix)
+    return os.path.join(gen, 'renut_' + suffix)
+
+
 BEGIN = '// banjo-nx: inline copies of tiny leaf functions of other files (tools/inline_leaves.py)'
 END = '// banjo-nx: end of the inline copies (tools/inline_leaves.py)'
 FUNC_RE = re.compile(r'^DEFINE_REX_FUNC\((sub_[0-9A-F]+)\) \{$')
-# FFXIII-2-Native-Switch (2026-11-08): with args_in_registers a call can be `__fast_sub_X(ctx, base, r3.u64, ...)`;
-# a function making one (every fast-entry wrapper) calls something and is no leaf. Without this the wrappers were copied
-# into other files, where their __fast_ callee is not declared (PC build errors).
-CALL_ANY_RE = re.compile(r'\b(\w+)\(ctx, base(?:\)|,)')
+CALL_ANY_RE = re.compile(r'\b(\w+)\(ctx, base\)')
 DIRECT_RE = re.compile(r'\b__imp__(sub_[0-9A-F]+)\(ctx, base\);')
 INL_RE = re.compile(r'\bREX_INL\((sub_[0-9A-F]+)\)\(ctx, base\);')
 PCH_MACRO = '''
@@ -113,7 +121,7 @@ def main():
             open(path, 'w', encoding='utf-8', newline='\n').write(new)
     if '--restore' in args:
         return
-    pch = os.path.join(gen, 'renut_pch.h')
+    pch = gen_file(gen, 'pch.h')
     if os.path.isfile(pch):
         p = open(pch, encoding='utf-8').read()
         if 'REX_INL(' not in p:
