@@ -17,7 +17,8 @@ import sys
 
 
 def relative(args, root, cwd):
-    """args with ROOT (either kind of slash, any case of the drive) as the way there from cwd; GCC's profile folders stay."""
+    """args with ROOT (either kind of slash, any case of the drive) as the way there from cwd; not GCC's profile folders, nor
+    macros (an #include of one looks from the source's folder)."""
     way = os.path.relpath(root, cwd).replace('\\', '/')
     here = os.path.relpath(cwd, root).replace('\\', '/')
     parts = [re.escape(p) for p in re.split(r'[\\/]+', root.rstrip('\\/'))]
@@ -26,7 +27,7 @@ def relative(args, root, cwd):
 
     def way_to(m):
         return '.' if m.group(1) else way
-    return [a if a.startswith('-fprofile-') else pattern.sub(way_to, a) for a in args]
+    return [a if a.startswith(('-fprofile-', '-D')) else pattern.sub(way_to, a) for a in args]
 
 
 def dumpdir(args, root, cwd):
@@ -52,7 +53,7 @@ if __name__ == '__main__':
         r = relative(['-I/r x/app/../sdk/include', '-I/r x', '/r x/app/out/switch/CMakeFiles/a.hxx', '-c', '/r x/app/src/a.cpp', '-fprofile-use=/r x/pgo',
                       '-I/r xy/z', '-DX="/r x/app/q"'], '/r x', '/r x/app/out/switch')
         assert r == ['-I../../../app/../sdk/include', '-I../../..', './CMakeFiles/a.hxx', '-c', '../../../app/src/a.cpp', '-fprofile-use=/r x/pgo',
-                     '-I/r xy/z', '-DX="../../../app/q"'], r
+                     '-I/r xy/z', '-DX="/r x/app/q"'], r
         d = dumpdir(['-o', 'x/CMakeFiles/a.dir/r_x/sdk/src/h.cpp.o', '-c', '/r x/sdk/src/h.cpp'], '/r x', '/r x/app/out/switch')
         assert d == ['-dumpdir', 'x/CMakeFiles/a.dir/r/sdk/src/'], d
         d = dumpdir(['-o', 'CMakeFiles/a.dir/g.cpp.o', '-c', '/r x/app/out/switch/g.cpp'], '/r x', '/r x/app/out/switch')

@@ -20,5 +20,7 @@ jobs:
       - run: |
           mkdir -p "no game"; touch "no game/x"
           ./build_switch.sh --iso "no game" --update "no game" --yes 2>&1 | tee log.txt || true
+          P=/opt/devkitpro/pacman/bin/pacman; [ -x $P ] && { $P -Si devkita64-gcc devkita64-binutils devkitA64 | grep -E "^(Repo|Name|Version|Arch|Depends)"; cat /opt/devkitpro/pacman/etc/pacman.conf | grep -vE "^#|^$"; uname -m; arch -x86_64 uname -m; } || true
           grep -q "no default.xex in" log.txt
+          cd /tmp; echo 'int f(){return 1;}' > a.c; ${DEVKITPRO:-/opt/devkitpro}/devkitA64/bin/aarch64-none-elf-gcc -ftest-coverage -c a.c; head -c 8 a.gcno | od -c
           grep "devkitPro .*GCC" log.txt

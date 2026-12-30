@@ -146,8 +146,6 @@ function IsDone($s) { Test-Path (Join-Path $Work "steps\$s.ok") }
 # The known-good inputs: the EU disc's default.xex and title update 6's default.xexp.
 $XexSha = '645745df61ea4466157dda317e0191424ccd47db46ee10f54c79db340dcdfe3b'
 $XexpSha = '8d48ccf8aabff2da2a1da3e4e4315fcb765007ac0c4d293880874f7464224029'
-# The compiler the PGO profile (pgo-inplace\) was recorded with: another GCC release ignores it, so the build goes without.
-$PgoGcc = '16.1'
 
 # ---- helpers --------------------------------------------------------------------------------------------------------
 function Sha($p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower() }
@@ -638,9 +636,11 @@ if ($PgoGenerate) { $build = Join-Path $repo 'app\out\switch-pgo-gen' }
 if (-not (IsDone 'switch')) {
     NeedFree 5 'the Switch build'
     $pgo = -not $NoPgo -and -not $PgoGenerate
-    $gccMm = ($gccVersion -split '\.')[0..1] -join '.'
-    if ($pgo -and $gccMm -ne $PgoGcc) { Warn "devkitA64 GCC ${gccVersion}: the PGO profile is from GCC $PgoGcc.x, so this build goes without it (slower)."; $pgo = $false }
-    if ($pgo -and -not (Get-ChildItem (Join-Path $repo 'pgo-inplace') -Filter '*.gcda' -ErrorAction SilentlyContinue)) { Warn 'no pgo-inplace\*.gcda: building without the PGO profile'; $pgo = $false }
+    if ($pgo) {   # the profile, for this release of GCC (tools\pgo_for_gcc.py)
+        $pgoLog = Join-Path $logDir 'pgo.log'
+        if ((Run $pgoLog $python @((Join-Path $repo 'tools\pgo_for_gcc.py'), (Join-Path $repo 'pgo-inplace'), $gccVersion, (Join-Path $repo 'out\pgo'))) -eq 0) { $pgoDir = (Get-Content $pgoLog | Select-Object -Last 1).Trim() }
+        else { Warn "$((Get-Content $pgoLog | Select-Object -Last 1)). This build goes without the speed profile (a slower game)."; $pgo = $false }
+    }
     Say "switch: the NRO (devkitA64, LTO$(if ($pgo) { ' + PGO' }); about 30-60 minutes, $Jobs jobs)"
     Remove-Made $build
     $py = $python.Replace('\', '/')
@@ -650,7 +650,7 @@ if (-not (IsDone 'switch')) {
         "-DREXSDK_DIR=$((Join-Path $repo 'sdk').Replace('\', '/'))", "-DREXGLUE_SWITCH_NVK_SDK=$($env:DEVKITPRO)/portlibs/switch",
         "-DPYTHON_EXECUTABLE=$py", "-DPython3_EXECUTABLE=$py",
         '-DSASRT_HOT_GUARD_FORMS=OFF', '-DSASRT_HOT_IN_PLACE=ON', '-DBANJO_RENUT_RELEASE_SHADERS=OFF', '-DBANJO_SWITCH_LTO=ON', "-DBANJO_SWITCH_LTO_JOBS=$Jobs")
-    if ($pgo) { $cfg += '-DBANJO_PGO=use' }
+    if ($pgo) { $cfg += @('-DBANJO_PGO=use', "-DBANJO_PGO_DIR_IN_PLACE=$($pgoDir.Replace('\', '/'))") }
     # Step 1 of a new PGO profile: the instrumented NRO (docs/building.md, section 4).
     if ($PgoGenerate) { $cfg += '-DBANJO_PGO=generate'; Note 'instrumented build for a new PGO profile (BANJO_PGO=generate)' }
     if ($Icon) { $cfg += "-DFFXIII2_NRO_ICON=$($iconJpg.Replace('\', '/'))" } else { $cfg += '-DFFXIII2_NRO_ICON=' }

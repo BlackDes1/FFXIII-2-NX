@@ -26,7 +26,6 @@ MODULES = ['default', 'z0070', 'z0130', 'z0160', 'z0161']
 # The known-good inputs: the EU disc's default.xex and title update 6's default.xexp.
 XEX_SHA = '645745df61ea4466157dda317e0191424ccd47db46ee10f54c79db340dcdfe3b'
 XEXP_SHA = '8d48ccf8aabff2da2a1da3e4e4315fcb765007ac0c4d293880874f7464224029'
-PGO_GCC = '16.1'  # the compiler the profile in pgo-inplace/ was recorded with: another release ignores it
 DKP_PACKAGES = ['switch-dev', 'deko3d', 'switch-zlib', 'switch-libzstd']
 MADE = ['out', 'app/out', 'app/generated', 'app/generated_args', 'app/generated_zones', 'sdk/out']  # what a build makes
 
@@ -150,7 +149,7 @@ class Build:
                      'sudo installer -pkg /tmp/devkitpro-pacman-installer.pkg -target /']
             pacman = '/opt/devkitpro/pacman/bin/pacman'
         elif not pacman and shutil.which('apt-get'):
-            first = ['curl -fL -o /tmp/install-devkitpro-pacman https://apt.devkitpro.org/install-devkitpro-pacman',
+            first = ['wget -O /tmp/install-devkitpro-pacman https://apt.devkitpro.org/install-devkitpro-pacman',
                      'chmod +x /tmp/install-devkitpro-pacman', 'sudo /tmp/install-devkitpro-pacman']
             pacman = 'dkp-pacman'
         elif not pacman:
@@ -367,10 +366,12 @@ class Build:
     # ---- 6. switch ---------------------------------------------------------------------------------------------------
     def step_switch(self):
         self.need_free(5, 'the Switch build')
-        pgo = not self.a.no_pgo
-        if pgo and not self.gcc.startswith(PGO_GCC + '.'):
-            note(f'!! devkitA64 GCC {self.gcc}: the profile is from GCC {PGO_GCC}.x, so this build goes without it (a slower game)')
-            pgo = False
+        pgo = ''
+        if not self.a.no_pgo:
+            r = subprocess.run([sys.executable, repo('tools/pgo_for_gcc.py'), repo('pgo-inplace'), self.gcc, repo('out/pgo')], capture_output=True, text=True)
+            pgo = r.stdout.strip()
+            if r.returncode:
+                note(f'!! {r.stderr.strip()}. This build goes without the speed profile (a slower game).')
         say(f'switch: the NRO (devkitA64, LTO{" + PGO" if pgo else ""}; about 30-60 minutes, {self.jobs} jobs)')
         build = repo('app/out/switch')
         remove(build)
@@ -380,7 +381,7 @@ class Build:
                f'-DBANJO_GLSLANG_VALIDATOR={repo("out/glslang/StandAlone/glslangValidator")}', '-DSASRT_HOT_GUARD_FORMS=OFF', '-DSASRT_HOT_IN_PLACE=ON',
                '-DBANJO_RENUT_RELEASE_SHADERS=OFF', '-DBANJO_SWITCH_LTO=ON', f'-DBANJO_SWITCH_LTO_JOBS={self.jobs}', f'-DFFXIII2_NRO_ICON={self.icon}']
         if pgo:
-            cfg.append('-DBANJO_PGO=use')
+            cfg += ['-DBANJO_PGO=use', f'-DBANJO_PGO_DIR_IN_PLACE={pgo}']
         self.run('configuring the Switch build', 'switch_configure.log', cfg)
         if not shutil.which('make'):
             note('!! no "make" on this computer: GCC optimises on one core only at the end (much slower). ' + ('xcode-select --install' if MAC else 'Install the package "make"') + ' helps.')
