@@ -98,7 +98,7 @@ def main():
         sys.exit('pgo_summary.py failed')
     # Port 753: for app/CMakeLists.txt, which stops a BANJO_PGO=use build of sources at another path.
     with open(os.path.join(out, 'source_root.sha256'), 'w', newline='\n') as f:
-        f.write(source_root_hash(root) + '\n')
+        f.write('relative\n')  # FFXIII-2: tools/relative_compile.py, a profile for every folder
     print('%d session(s) merged into %d file(s) in %s' % (len(files), count, out))
     # Port 1268: the copies' shards this profile was trained with, for tools/localize_native.py (a hooked session's pgo/
     # is not read there).

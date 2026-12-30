@@ -146,7 +146,7 @@ function IsDone($s) { Test-Path (Join-Path $Work "steps\$s.ok") }
 # The known-good inputs: the EU disc's default.xex and title update 6's default.xexp.
 $XexSha = '645745df61ea4466157dda317e0191424ccd47db46ee10f54c79db340dcdfe3b'
 $XexpSha = '8d48ccf8aabff2da2a1da3e4e4315fcb765007ac0c4d293880874f7464224029'
-# The compiler the PGO profile (pgo\) was recorded with: another GCC release ignores it, so the build goes without.
+# The compiler the PGO profile (pgo-inplace\) was recorded with: another GCC release ignores it, so the build goes without.
 $PgoGcc = '16.1'
 
 # ---- helpers --------------------------------------------------------------------------------------------------------
@@ -196,7 +196,7 @@ function Remove-Made([string]$p) {
     $full = (Resolve-Path -LiteralPath $p).Path.TrimEnd('\')
     $ok = $false
     foreach ($root in @($Work, $Tools)) { if ($full.StartsWith($root.TrimEnd('\') + '\', 'OrdinalIgnoreCase') -or $full -ieq $root.TrimEnd('\')) { $ok = $true } }
-    foreach ($rel in @('out', 'app\out', 'app\generated', 'app\generated_zones', 'sdk\out')) {
+    foreach ($rel in @('out', 'app\out', 'app\generated', 'app\generated_args', 'app\generated_zones', 'sdk\out')) {
         $r = Join-Path $repo $rel
         if ($full -ieq $r -or $full.StartsWith($r + '\', 'OrdinalIgnoreCase')) { $ok = $true }
     }
@@ -367,8 +367,8 @@ if (-not (IsDone 'tools')) {
 if (-not (Test-Path $dkpFile)) { Fail 'the tools step did not finish: run again with -From tools' }
 $dkp = (Get-Content $dkpFile -TotalCount 1).Trim()
 $env:DEVKITPRO = $dkp.Replace('\', '/')
-$env:FFX_PYTHON = $python
-$env:FFX_ZSTD = $zstd
+$env:PY = $python       # tools\switch_shaders.ps1
+$env:ZSTD = $zstd       # tools\deko3d_shader_package.py, tools\deko3d_dksh_dict.py
 $gcc = Join-Path $dkp 'devkitA64\bin\aarch64-none-elf-gcc.exe'
 $gccVersion = (& $gcc -dumpfullversion).Trim()
 Note "devkitPro $dkp (GCC $gccVersion), Python $python"
@@ -397,12 +397,13 @@ $places = @(
     @('rexglue.exe', 'sdk\out\win-amd64'), @('rexruntime.dll', 'sdk\out\win-amd64'),
     @('XenosRecomp.exe', 'app\out\pc\xenos_recomp\build\XenosRecomp'),
     @('spirv-cross.exe', 'out\deko3d_tools\spirv-cross-build'), @('uam.exe', 'out\deko3d_tools\uam-build'),
-    @('glslangValidator.exe', 'out\glslang\StandAlone'))
+    @('glslangValidator.exe', 'out\glslang\StandAlone'), @('args_late.exe', 'out'), @('fnv1a64.dll', 'out'))
 foreach ($pl in $places) {
     $d = Join-Path $repo $pl[1]
     New-Item -ItemType Directory -Force $d | Out-Null
     Copy-Item -Force (Join-Path $bin $pl[0]) $d
 }
+(Get-Item (Join-Path $repo 'out\args_late.exe')).LastWriteTime = Get-Date   # tools\args_late.py builds an older one again
 Copy-Item -Force (Join-Path $dxc 'dxcompiler.dll'), (Join-Path $dxc 'dxil.dll') (Join-Path $repo 'app\out\pc\xenos_recomp\build\XenosRecomp')
 
 # ---- 2. extract -----------------------------------------------------------------------------------------------------
@@ -465,8 +466,6 @@ if (-not (IsDone 'codegen')) {
     $env:REXGLUE_DUMP_IMAGE = Join-Path $repo 'out\renut_image.bin'
     $env:REX_MAX_JUMP_TABLE_ENTRIES = '1024'
     $env:REXSDK_DIR = Join-Path $repo 'sdk'
-    # The post passes as this port's builds ran them (dead_ctx_defs off: it does not see the fast bodies).
-    $env:BANJO_DEAD_DEFS_OFF = '1'
     $rexglue = Join-Path $repo 'sdk\out\win-amd64\rexglue.exe'
     foreach ($z in @('z0070', 'z0130', 'z0160', 'z0161')) {
         Note "codegen default.xex + $z.xex"
@@ -476,6 +475,9 @@ if (-not (IsDone 'codegen')) {
     New-Item -ItemType Directory -Force (Join-Path $repo 'app\generated\hot') | Out-Null
     Note 'the optimising post passes'
     Py 'the post passes' 'post_codegen.log' @((Join-Path $repo 'tools\post_codegen.py'))
+    # As in the build tested on the console: every return address is stored (renut_config.toml: elide_lr_stores = false).
+    Py 'the return addresses' 'post_codegen.log' @((Join-Path $repo 'tools\dead_lr_stores.py'), '--gen', (Join-Path $repo 'app\generated'), '--restore')
+    Py 'the hook check (a hooked function is called past its hook)' 'post_codegen.log' @((Join-Path $repo 'tools\hook_bypass_check.py'))
     Done 'codegen'
 }
 
@@ -497,6 +499,7 @@ if (-not $NoShaderStore -and -not $SkipHashCheck) {
         $toolFiles = @('tools\switch_shaders.ps1', 'tools\deko3d_shaders.py', 'tools\deko3d_glsl_opt.py', 'tools\deko3d_shader_package.py',
             'tools\renut_early_alpha.py', 'tools\renut_switch_shader_cache.py', 'tools\deko3d_variant_cache.py', 'tools\renut_shader_dump.py',
             'tools\ffxiii2_scan_shaders.py', 'tools\gh\iso_tool.py', 'app\config\ffxiii2\embedded_shaders.txt',
+            'app\config\ffxiii2\shader_variants.txt', 'tools\pgr3_no_fallthrough.py', 'tools\deko3d_dksh_dict.py',
             'app\thirdparty\reblue-XenosRecomp\XenosRecomp\shader_common.h',
             'tools\gh\bin\XenosRecomp.exe', 'tools\gh\bin\spirv-cross.exe', 'tools\gh\bin\uam.exe', 'tools\gh\bin\glslangValidator.exe')
         foreach ($l in Get-ChildItem (Join-Path $repo 'app\config\ffxiii2\pipeline_lists') -Filter '*.bin' | Sort-Object Name) { $toolFiles += $l.FullName.Substring($repo.Length + 1) }
@@ -607,11 +610,15 @@ if (-not (IsDone 'shaders')) {
 # ---- 5. the shader cache (DKSH, compiled on the PC with the console's uam) -----------------------------------------
 if (-not (IsDone 'cache')) {
     NeedFree 4 'the shader cache'
-    Say 'cache: the pipelines of the recorded play-throughs + every generic variant (about 30-60 minutes)'
-    $a = @((Join-Path $repo 'tools\deko3d_variant_cache.py'))
+    Say 'cache: the variants of the recorded play-throughs + every generic variant (about 30-60 minutes)'
+    # First the recorded ones; from them the dictionary the console unpacks with; then all of them, packed (2 GB -> 0.6 GB).
+    $a = @((Join-Path $repo 'tools\deko3d_variant_cache.py'), '--import-variants', (Join-Path $repo 'app\config\ffxiii2\shader_variants.txt'))
     foreach ($l in Get-ChildItem (Join-Path $repo 'app\config\ffxiii2\pipeline_lists') -Filter '*.bin' | Sort-Object Name) { $a += @('--list', $l.FullName) }
-    $a += @('--generic', '--glsl', (Join-Path $sh 'glsl_opt'), '--out', (Join-Path $sh 'deko3d_shaders.bin'), '--jobs', "$cores")
-    Py 'the shader cache' 'cache.log' $a
+    $a += @('--shipped-only', '--res-copies', '--glsl', (Join-Path $sh 'glsl_opt'), '--jobs', "$cores")
+    Py 'the shader cache (recorded)' 'cache.log' ($a + @('--out', (Join-Path $sh 'cache_recorded.bin')))
+    Py 'the shader cache (dictionary)' 'cache.log' @((Join-Path $repo 'tools\deko3d_dksh_dict.py'), (Join-Path $sh 'cache_recorded.bin'), (Join-Path $sh 'dksh.dict'))
+    Py 'the shader cache' 'cache.log' ($a + @('--generic', '--merge', (Join-Path $sh 'cache_recorded.bin'), '--dksh-dict', (Join-Path $sh 'dksh.dict'),
+        '--out', (Join-Path $sh 'deko3d_shaders.bin')))
     if (-not (Test-Path (Join-Path $sh 'deko3d_shaders.bin'))) { Fail "the shader cache was not made ($logDir\cache.log)" }
     Copy-Item -Force (Join-Path $sh 'deko3d_shaders.bin') (Join-Path $sd 'deko3d_shaders.bin')
     if ($store -and (Test-Path (Join-Path $store 'renut_switch\shader_cache_switch.cpp'))) {
@@ -633,7 +640,7 @@ if (-not (IsDone 'switch')) {
     $pgo = -not $NoPgo -and -not $PgoGenerate
     $gccMm = ($gccVersion -split '\.')[0..1] -join '.'
     if ($pgo -and $gccMm -ne $PgoGcc) { Warn "devkitA64 GCC ${gccVersion}: the PGO profile is from GCC $PgoGcc.x, so this build goes without it (slower)."; $pgo = $false }
-    if ($pgo -and -not (Get-ChildItem (Join-Path $repo 'pgo') -Filter '*.gcda' -ErrorAction SilentlyContinue)) { Warn 'no pgo\*.gcda: building without the PGO profile'; $pgo = $false }
+    if ($pgo -and -not (Get-ChildItem (Join-Path $repo 'pgo-inplace') -Filter '*.gcda' -ErrorAction SilentlyContinue)) { Warn 'no pgo-inplace\*.gcda: building without the PGO profile'; $pgo = $false }
     Say "switch: the NRO (devkitA64, LTO$(if ($pgo) { ' + PGO' }); about 30-60 minutes, $Jobs jobs)"
     Remove-Made $build
     $py = $python.Replace('\', '/')
@@ -642,10 +649,10 @@ if (-not (IsDone 'switch')) {
         "-DCMAKE_TOOLCHAIN_FILE=$((Join-Path $repo 'tools\switch\cmake\switch-devkitA64.cmake').Replace('\', '/'))",
         "-DREXSDK_DIR=$((Join-Path $repo 'sdk').Replace('\', '/'))", "-DREXGLUE_SWITCH_NVK_SDK=$($env:DEVKITPRO)/portlibs/switch",
         "-DPYTHON_EXECUTABLE=$py", "-DPython3_EXECUTABLE=$py",
-        '-DBANJO_GEN_R1_LOCAL=ON', '-DBANJO_GEN_LR_WRITE_SAME=ON', '-DBANJO_SWITCH_LTO=ON', "-DBANJO_SWITCH_LTO_JOBS=$Jobs")
+        '-DSASRT_HOT_GUARD_FORMS=OFF', '-DSASRT_HOT_IN_PLACE=ON', '-DBANJO_RENUT_RELEASE_SHADERS=OFF', '-DBANJO_SWITCH_LTO=ON', "-DBANJO_SWITCH_LTO_JOBS=$Jobs")
     if ($pgo) { $cfg += '-DBANJO_PGO=use' }
-    # Step 1 of a new PGO profile: the instrumented NRO (no LTO; GCC instruments before the inliner), docs/native/pgo.md.
-    if ($PgoGenerate) { $cfg = @($cfg | ForEach-Object { if ($_ -eq '-DBANJO_SWITCH_LTO=ON') { '-DBANJO_SWITCH_LTO=OFF' } else { $_ } }) + '-DBANJO_PGO=generate'; Note 'instrumented build for a new PGO profile (BANJO_PGO=generate, no LTO)' }
+    # Step 1 of a new PGO profile: the instrumented NRO (docs/building.md, section 4).
+    if ($PgoGenerate) { $cfg += '-DBANJO_PGO=generate'; Note 'instrumented build for a new PGO profile (BANJO_PGO=generate)' }
     if ($Icon) { $cfg += "-DFFXIII2_NRO_ICON=$($iconJpg.Replace('\', '/'))" } else { $cfg += '-DFFXIII2_NRO_ICON=' }
     RunOk 'configuring the Switch build' (Join-Path $logDir 'switch_configure.log') $cmake $cfg
     # GCC runs the link-time optimisation's partitions in parallel only through GNU make (else: "using serial
@@ -744,7 +751,7 @@ if (-not (IsDone 'cleanup')) {
         Say 'cleanup: the files the build made (only the SD folder and the logs stay)'
         $assets = Join-Path $repo 'app\assets'
         if (Test-Path -LiteralPath $assets) { & $cmdExe /c rmdir "$assets" | Out-Null }
-        foreach ($d in @('out', 'app\out', 'app\generated', 'app\generated_zones', 'sdk\out')) { Remove-Made (Join-Path $repo $d) }
+        foreach ($d in @('out', 'app\out', 'app\generated', 'app\generated_args', 'app\generated_zones', 'sdk\out')) { Remove-Made (Join-Path $repo $d) }
         foreach ($d in @('codegen_assets', 'tu', 'dlc_x', 'nro_icon.jpg')) { Remove-Made (Join-Path $Work $d) }
     }
     if (-not $KeepTools) {

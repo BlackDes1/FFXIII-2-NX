@@ -33,6 +33,13 @@ cfg "$ROOT/app/thirdparty/uam" uam
 cmake --build "$W/uam" --target uam_tool
 cp "$W/uam/uam" "$OUT/"
 
+echo "== zstd, fnv1a64"
+cfg "$ROOT/app/thirdparty/reblue-XenosRecomp/thirdparty/zstd/build/cmake" zstd -DZSTD_BUILD_PROGRAMS=ON -DZSTD_BUILD_SHARED=OFF \
+    -DZSTD_BUILD_TESTS=OFF -DZSTD_PROGRAMS_LINK_SHARED=OFF
+cmake --build "$W/zstd" --target zstd
+cp "$W/zstd/programs/zstd" "$OUT/"
+"$CC" -O2 -shared -fPIC "$ROOT/tools/fnv1a64.c" -o "$OUT/fnv1a64.so"
+
 echo "== args_late"
 "$CXX" -std=c++20 -O2 ${MAC:+-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-13.3}} $([ -n "$MAC" ] || echo -static-libstdc++ -static-libgcc) \
     -I "$ROOT/sdk/thirdparty/fmt/include" "$ROOT/tools/args_late.cpp" -o "$OUT/args_late"
@@ -67,14 +74,31 @@ cmake --build "$W/sdk" --target rexglue
 cp "$W"/sdk/out/rexglue "$OUT/"
 cp "$W"/sdk/out/librexruntime.* "$OUT/"
 
-strip ${MAC:+-x} "$OUT"/{uam,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue} "$OUT"/librexruntime.*
-if [ -n "$MAC" ]; then codesign -f -s - "$OUT"/*; fi   # a changed program needs a new (ad hoc) signature on Apple Silicon
+strip ${MAC:+-x} "$OUT"/{uam,zstd,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue} "$OUT"/librexruntime.*
+if [ -n "$MAC" ]; then   # a changed program needs a new (ad hoc) signature on Apple Silicon
+    for f in "$OUT"/{uam,zstd,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue} "$OUT"/*.dylib "$OUT"/fnv1a64.so; do codesign -f -s - "$f"; done
+fi
+
+echo "== Python 3.14 with the modules the scripts use, CMake and Ninja"
+rm -rf "$W/python" "$OUT/python"
+command -v uv >/dev/null || python3 -m pip install -q uv || python3 -m pip install -q --break-system-packages uv
+UV="$(command -v uv || echo "python3 -m uv")"
+$UV python install 3.14 --install-dir "$W/python"
+cp -R "$(ls -d "$W"/python/cpython-3.14*/ | head -1)" "$OUT/python"
+"$OUT/python/bin/python3" -m pip install -q --break-system-packages --no-warn-script-location 'xxhash>=3.5' 'zstandard>=0.25' 'pillow>=11.3' \
+    'cmake==3.31.6' 'ninja==1.12.1'
+rm -rf "$OUT"/python/lib/python3.14/test "$OUT"/python/share
+find "$OUT/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 
 echo "== each program starts"
 cd "$OUT"
 ./uam --version
 ./spirv-cross --help >/dev/null 2>&1 || [ $? -le 1 ]
 ./glslangValidator --version | head -1
+./zstd --version
+python/bin/python3 -c 'import cmake, ninja, xxhash, zstandard, PIL, os, subprocess, ctypes; from compression import zstd
+subprocess.run([os.path.join(cmake.CMAKE_BIN_DIR, "cmake"), "--version"], check=True); subprocess.run([os.path.join(ninja.BIN_DIR, "ninja"), "--version"], check=True)
+ctypes.CDLL("./fnv1a64.so").fnv1a64'
 ./rexglue --help >/dev/null
 printf '#version 460\nlayout(location=0) out vec4 c; void main(){c=vec4(1.0);}\n' > "$W/t.frag"
 ./glslangValidator -V "$W/t.frag" -o "$W/t.spv" >/dev/null && ./spirv-cross "$W/t.spv" --version 460 --output "$W/t.glsl"

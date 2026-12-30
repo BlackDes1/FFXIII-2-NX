@@ -42,7 +42,7 @@ def _fnv_lib():
     """ssasr-nx (2026-11-30): out/fnv1a64.dll (tools/fnv1a64.c, built here with clang when it is not there) does the
     same hash 80 times faster; without it, the loop below."""
     import ctypes
-    dll = os.path.join(ROOT, 'out', 'fnv1a64.dll')
+    dll = os.path.join(ROOT, 'out', 'fnv1a64.dll' if os.name == 'nt' else 'fnv1a64.so')
     if not os.path.isfile(dll):
         clang = 'C:/devkitPro/msys2/clang64/bin/clang.exe'
         if os.path.isfile(clang):
@@ -1165,6 +1165,7 @@ def main():
     ap.add_argument('--drop', default='',
                     help="pgr3-nx (2026-12-03): constant ids taken out of every pipeline's variants ('1350-1355,1404'): "
                          "features the lists were recorded with that the shipped settings now leave off")
+    ap.add_argument('--import-variants', action='append', default=[], help="a list --export-variants wrote: its variants too")
     ap.add_argument('--runtime-log', action='append', default=[],
                     help="a console's renut log: the run-time variants it names (base size and hash) are added")
     a = ap.parse_args()
@@ -1342,7 +1343,7 @@ def main():
         pipelines = [(h, {k: v for k, v in sp.items() if k not in ids}) for h, sp in pipelines]
         print(f'deko3d_variant_cache: --drop {a.drop}: {dropped} of {len(pipelines)} pipelines had one of them')
     # banjo-nx (2026-11-22): --runtime-log alone is enough (a small cache of a level's misses, appended to the card's).
-    if not pipelines and not a.generic and not a.runtime_log and not a.layout_cross and not a.target_cross:
+    if not pipelines and not a.generic and not a.runtime_log and not a.import_variants and not a.layout_cross and not a.target_cross:
         sys.exit('deko3d_variant_cache: no pipelines (--list, --variants or --runtime-log)')
 
     todo = {}
@@ -1521,6 +1522,25 @@ def main():
                 rt_added += 1
         print(f'deko3d_variant_cache: run-time log variants: {rt_added} added, {rt_known} the lists had already, '
               f'{rt_unmatched} without their GLSL (another shader package)')
+    # FFXIII-2: --export-variants' own list read back in (app/config/ffxiii2/shader_variants.txt: shader hashes and numbers).
+    for path in a.import_variants:
+        added = absent = 0
+        for line in open(path, encoding='utf-8'):
+            stem, _, pairs = line.strip().partition(' ')
+            file = os.path.join(a.glsl, stem + '.glsl')
+            if not re.fullmatch(r'(vs|ps)_[0-9A-F]{16}', stem) or not os.path.isfile(file):
+                absent += 1
+                continue
+            defines = ''.join('#define SPIRV_CROSS_CONSTANT_ID_%d %du\n' % tuple(map(int, p.split('='))) for p in pairs.split(',') if p)
+            if (stem[:2], stem[3:], digest(defines)) in seen:
+                continue
+            seen.add((stem[:2], stem[3:], digest(defines)))
+            text = open(file, 'rb').read().decode('utf-8')
+            key = fnv1a64(variant_text(text, defines).encode('utf-8'))
+            todo.setdefault(key, (key, 'vert' if stem[:2] == 'vs' else 'frag', lambda g=text, d=defines: variant_text(g, d).encode('utf-8')))
+            names.setdefault(key, (stem + '.glsl', defines, ''))
+            added += 1
+        print(f'deko3d_variant_cache: {path}: {added} variants added, {absent} lines without their GLSL')
     os.makedirs(os.path.dirname(memo_path), exist_ok=True)
     if old_memo:  # (carried over by the digest: the file is a tenth of its size)
         memo = {k if '|#define' not in k else k[:k.index('|#define') + 1] + digest(k[k.index('|#define') + 1:]): v for k, v in memo.items()}
