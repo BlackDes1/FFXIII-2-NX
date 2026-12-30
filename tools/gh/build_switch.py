@@ -380,7 +380,7 @@ class Build:
         cfg = [self.cmake, '-S', repo('app'), '-B', build, '-G', 'Ninja', f'-DCMAKE_MAKE_PROGRAM={self.ninja}', '-DCMAKE_BUILD_TYPE=Release', '-DKATAMARI_RENUT_HOOKS=ON',
                f'-DCMAKE_TOOLCHAIN_FILE={repo("tools/switch/cmake/switch-devkitA64.cmake")}', f'-DREXSDK_DIR={repo("sdk")}',
                f'-DREXGLUE_SWITCH_NVK_SDK={self.dkp}/portlibs/switch', f'-DPYTHON_EXECUTABLE={sys.executable}', f'-DPython3_EXECUTABLE={sys.executable}',
-               f'-DBANJO_GLSLANG_VALIDATOR={repo("out/glslang/StandAlone/glslangValidator")}', '-DSASRT_HOT_GUARD_FORMS=OFF', '-DSASRT_HOT_IN_PLACE=ON',
+               f'-DBANJO_GLSLANG_VALIDATOR={repo("out/glslang/StandAlone/glslangValidator")}', f'-DRENUT_DXC_TOOL={os.path.join(self.host, "dxc")}', '-DSASRT_HOT_GUARD_FORMS=OFF', '-DSASRT_HOT_IN_PLACE=ON',
                '-DBANJO_RENUT_RELEASE_SHADERS=OFF', '-DBANJO_SWITCH_LTO=ON', f'-DBANJO_SWITCH_LTO_JOBS={self.jobs}', f'-DFFXIII2_NRO_ICON={self.icon}']
         if pgo:
             cfg += ['-DBANJO_PGO=use', f'-DBANJO_PGO_DIR_IN_PLACE={pgo}']

@@ -65,6 +65,9 @@ cfg "$W/xenos-src" xenos -DXENOS_RECOMP_RENUT=ON -DXENOS_RECOMP_DXIL=OFF -DCMAKE
 cmake --build "$W/xenos" --target XenosRecomp
 cp "$W/xenos/XenosRecomp/XenosRecomp" "$OUT/"
 if [ -n "$MAC" ]; then cp "$W/dxc-bin/lib/$A/libdxcompiler.dylib" "$OUT/"; else cp "$W/dxc-bin/lib/$A/libdxcompiler.so" "$OUT/"; fi
+cp "$W/dxc-bin/bin/$A/dxc-$([ -n "$MAC" ] && echo macos || echo linux)" "$OUT/dxc.bin"   # the renderer's own shaders are HLSL
+printf '%s\n' '#!/bin/sh' 'D="$(cd "$(dirname "$0")" && pwd)"' 'export LD_LIBRARY_PATH="$D" DYLD_LIBRARY_PATH="$D"' 'exec "$D/dxc.bin" "$@"' > "$OUT/dxc"
+chmod +x "$OUT/dxc" "$OUT/dxc.bin"
 
 echo "== rexglue"
 cfg "$ROOT/sdk" sdk -DREXGLUE_HEADLESS_TOOL=ON -DREXGLUE_OUTPUT_IN_BUILD=ON -DREXGLUE_ENABLE_TRACY=OFF \
@@ -75,7 +78,7 @@ cp "$W"/sdk/out/librexruntime.* "$OUT/"
 
 strip ${MAC:+-x} "$OUT"/{uam,zstd,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue} "$OUT"/librexruntime.*
 if [ -n "$MAC" ]; then   # a changed program needs a new (ad hoc) signature on Apple Silicon
-    for f in "$OUT"/{uam,zstd,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue} "$OUT"/*.dylib "$OUT"/fnv1a64.so; do codesign -f -s - "$f"; done
+    for f in "$OUT"/{uam,zstd,args_late,spirv-cross,glslangValidator,XenosRecomp,rexglue,dxc.bin} "$OUT"/*.dylib "$OUT"/fnv1a64.so; do codesign -f -s - "$f"; done
 fi
 
 echo "== Python 3.14 with the modules the scripts use, CMake and Ninja"
@@ -101,6 +104,8 @@ ctypes.CDLL("./fnv1a64.so").fnv1a64'
 ./rexglue --help >/dev/null
 printf '#version 460\nlayout(location=0) out vec4 c; void main(){c=vec4(1.0);}\n' > "$W/t.frag"
 ./glslangValidator -V "$W/t.frag" -o "$W/t.spv" >/dev/null && ./spirv-cross "$W/t.spv" --version 460 --output "$W/t.glsl"
+printf 'float4 main(float4 p : SV_Position) : SV_Target { return p; }\n' > "$W/t.hlsl"
+./dxc -T ps_6_0 -E main -spirv -Fo "$W/h.spv" "$W/t.hlsl" && ./spirv-cross "$W/h.spv" --version 460 >/dev/null
 ./uam -s frag -o "$W/t.dksh" "$W/t.glsl" && test -s "$W/t.dksh"
 echo "== and the code generator works (a tiny program of our own)"
 python/bin/python3 "$ROOT/tools/tests/tiny_xex.py" ./rexglue "$W/tiny"

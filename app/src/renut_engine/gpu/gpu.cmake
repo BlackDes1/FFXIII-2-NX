@@ -75,7 +75,10 @@ set_target_properties(renut_smolv PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # DXC: the copy vendored with XenosRecomp covers Windows and Linux.
 # ---------------------------------------------------------------------------
 set(RENUT_DXC_BIN_DIR "${RENUT_XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64")
-if(CMAKE_HOST_WIN32)
+set(RENUT_DXC_TOOL "" CACHE FILEPATH "Another dxc (FFXIII-2: the builder's for Linux and macOS)")
+if(RENUT_DXC_TOOL)
+    set(RENUT_DXC "${RENUT_DXC_TOOL}")
+elseif(CMAKE_HOST_WIN32)
     set(RENUT_DXC "${RENUT_DXC_BIN_DIR}/dxc.exe")
 else()
     # The Linux binary finds libdxcompiler next to it.
