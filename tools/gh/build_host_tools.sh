@@ -102,4 +102,7 @@ ctypes.CDLL("./fnv1a64.so").fnv1a64'
 printf '#version 460\nlayout(location=0) out vec4 c; void main(){c=vec4(1.0);}\n' > "$W/t.frag"
 ./glslangValidator -V "$W/t.frag" -o "$W/t.spv" >/dev/null && ./spirv-cross "$W/t.spv" --version 460 --output "$W/t.glsl"
 ./uam -s frag -o "$W/t.dksh" "$W/t.glsl" && test -s "$W/t.dksh"
+echo "== and the code generator works (a tiny program of our own)"
+python/bin/python3 "$ROOT/tools/tests/tiny_xex.py" ./rexglue "$W/tiny"
+mkdir -p "$W/none"; ./XenosRecomp "$W/none" "$W/none.cpp" "$ROOT/app/thirdparty/reblue-XenosRecomp/XenosRecomp/shader_common.h" >/dev/null || [ $? -le 2 ]
 ls -la "$OUT"
