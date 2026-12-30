@@ -26,7 +26,9 @@ MODULES = ['default', 'z0070', 'z0130', 'z0160', 'z0161']
 # The known-good inputs: the EU disc's default.xex and title update 6's default.xexp.
 XEX_SHA = '645745df61ea4466157dda317e0191424ccd47db46ee10f54c79db340dcdfe3b'
 XEXP_SHA = '8d48ccf8aabff2da2a1da3e4e4315fcb765007ac0c4d293880874f7464224029'
-DKP_PACKAGES = ['switch-dev', 'deko3d', 'switch-zlib', 'switch-libzstd']
+# By name, not the group switch-dev: its devkitA64-gdb asks for a newer compiler than devkitPro has for Apple Silicon (2026-12-30).
+DKP_PACKAGES = ['devkita64-gcc', 'devkita64-binutils', 'devkita64-newlib', 'devkita64-rules', 'libnx', 'deko3d', 'switch-tools', 'general-tools',
+                'switch-zlib', 'switch-libzstd']
 MADE = ['out', 'app/out', 'app/generated', 'app/generated_args', 'app/generated_zones', 'sdk/out']  # what a build makes
 
 
@@ -163,7 +165,7 @@ class Build:
             fail('run the commands above yourself, then start the build again')
         for c in commands:
             if subprocess.run(c, shell=True).returncode:
-                fail(f'"{c}" failed')
+                fail(f'"{c}" failed. Install devkitPro as https://devkitpro.org/wiki/Getting_Started says (packages: {" ".join(DKP_PACKAGES)}), then start this again.')
         if not self.devkitpro():
             fail('devkitPro is still incomplete: ' + ', '.join(DKP_PACKAGES) + ' are needed (another place than /opt/devkitpro: --devkitpro)')
 
