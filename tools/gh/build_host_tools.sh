@@ -86,7 +86,7 @@ UV="$(command -v uv || echo "python3 -m uv")"
 $UV python install 3.14 --install-dir "$W/python"
 cp -R "$(ls -d "$W"/python/cpython-3.14*/ | head -1)" "$OUT/python"
 "$OUT/python/bin/python3" -m pip install -q --break-system-packages --no-warn-script-location 'xxhash>=3.5' 'zstandard>=0.25' 'pillow>=11.3' \
-    'cmake==3.31.6' 'ninja==1.12.1'
+    'cmake==3.31.6' 'ninja==1.13.0'
 rm -rf "$OUT"/python/lib/python3.14/test "$OUT"/python/share
 find "$OUT/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 

@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [host-tools]
+    paths: [sdk/**, app/thirdparty/**, tools/gh/build_host_tools.sh, tools/args_late.cpp, .github/workflows/host-tools.yml]
 permissions:
   contents: write
 env:
