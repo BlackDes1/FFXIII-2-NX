@@ -6,6 +6,8 @@ It is not an emulator. The PowerPC code of the game's `default.xex` and its four
 to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for the Switch's Cortex-A57; the game's
 Direct3D calls are drawn on the Switch GPU's own API, deko3d, by reNut's Direct3D-level renderer.
 
+**Builders: Windows, Linux and macOS** (Apple Silicon and Intel). What changed in 1.2: [below](#new-in-12).
+
 > [!IMPORTANT]
 > **This repository contains no game data and nothing made from it**: no executable, no recompiled code, no shaders,
 > no textures, no prebuilt `.nro`. You need your own copy of the game, and the build makes everything on your PC
@@ -17,6 +19,22 @@ Direct3D calls are drawn on the Switch GPU's own API, deko3d, by reNut's Direct3
 >
 > Other regions or title updates are not supported (the function tables are for this executable; the build checks
 > the SHA-256 of `default.xex` and `default.xexp`).
+
+## New in 1.2
+
+- **Faster:** New Bodhum on a Switch in handheld mode at the stock clocks: 25-27 fps (20.7 before these changes on the same base, 25.0 in
+  version 1.1.1 built where its profile was recorded; built anywhere else 1.1.1 lost most of that profile, which is fixed).
+- **Picture:** characters too bright and a blurry picture (the scene's depth was read wrongly), shadows that vanished.
+- **No freeze after closing the game**, and no network loss after a quarter of an hour of play.
+- **DLC costumes and weapons that were invisible** ([#9](https://github.com/BlackDes1/FFXIII-2-NX/issues/9)): their shaders are found in every kind of package now.
+- **Achievement names for PortZone** ([#8](https://github.com/BlackDes1/FFXIII-2-NX/issues/8)): `achievements/names.toml`, written at the first start.
+- **A new options menu** (**+** and **-** together).
+- **Builders for Linux and macOS.**
+- Now based on [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) `7605338`, with the audio code and loader
+  improvements of [fnxf_xiii-2](https://github.com/recomp-nx/fnxf_xiii-2) 1.0.3.
+
+Updating from 1.1.1: build again (all steps) and copy the three files `ffxiii2.nro`, `deko3d_glsl.bin` and `deko3d_shaders.bin` together; your
+saves and game files stay. Delete `deko3d_shaders.bin.idx` on the card if there is one.
 
 ## Your files: SHA-256 checksums
 
@@ -40,7 +58,9 @@ An ISO made with another dumping tool (or trimmed) can have a different checksum
 that its `default.xex` and the title update's `default.xexp` match the second table. A folder with the disc's files
 works too.
 
-## Build (Windows 10/11 x64)
+## Build
+
+Windows 10/11 x64 first; [Linux and macOS](#linux-and-macos) further down.
 
 ### The easy way: the builder window
 
@@ -90,6 +110,33 @@ build_switch.cmd -Iso "D:\Games\Final Fantasy XIII-2 (Europe).iso" -Update "D:\G
 or just **double-click `build_switch.cmd`**: it asks for the three paths (press Enter at the DLC question to build
 without it).
 
+### Linux and macOS
+
+Download this repository, open a terminal in its folder and start
+
+```bash
+bash build_switch.sh
+```
+
+It asks for the three paths (you can drop the files into the terminal window). On macOS you can also double-click
+`FFXIII-2-NX Builder.command`; the first time macOS wants a right click and *Open*. With options instead of questions:
+
+```bash
+bash build_switch.sh --iso "~/Games/Final Fantasy XIII-2 (Europe).iso" --update ~/Games/tu0000000b_00000000 --dlc ~/Games/dlc --sd-card /Volumes/SWITCH
+```
+
+- It runs on x86-64 and ARM64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, ...) and on macOS 13.3 or newer.
+- The tools (about 100 MB: a Python, CMake, the code and shader translators) come from this project's releases, are checked by
+  SHA-256 and stay in `.tools/`.
+- **devkitPro** (the Switch compiler) is installed with its own package manager when it is missing. The script shows the commands and asks first;
+  `sudo` asks for your password.
+- For the long link step GCC wants `make` (macOS: `xcode-select --install`).
+- `bash build_switch.sh --help` lists the options. They are the Windows ones, written `--no-game-files`, `--sd-card`, `--from STEP` and so on.
+
+The steps and the result are the same as on Windows; the paragraphs below describe them.
+
+### What it does
+
 **Only the Switch version is built** — no PC build, no Visual Studio, no LLVM. The script downloads and sets up
 everything it needs by itself, into a tools folder (`.tools` in the repository, or `C:\ffxiii2nx_tools` when the
 repository's path has spaces): CMake, Ninja, a portable Python with `xxhash` and `zstandard`, Zstandard, and
@@ -104,8 +151,8 @@ tools of the shader chain are prebuilt in [`tools/gh/bin`](tools/gh/bin/README.m
 | `extract` | your ISO (`tools/gh/iso_tool.py`) and the title update (`tools/stfs_extract.py`); the SHA-256 check |
 | `codegen` | the PowerPC code → C++ (ReXGlue per module, then the optimising post passes) |
 | `shaders` | every shader container of your game files (scanned straight from the ISO), the title update and the DLC → SPIR-V → GLSL for deko3d (`tools/switch_shaders.ps1`) |
-| `cache`   | the **shader cache**: every pipeline of the recorded play-throughs (`app/config/ffxiii2/pipeline_lists`, shader hashes and render states only) plus every shader's generic variant, compiled for the Switch GPU with the console's uam |
-| `switch`  | the NRO (devkitA64, link-time optimisation + the profile-guided optimisation profile in `pgo/`) |
+| `cache`   | the **shader cache**: every shader variant of the recorded play-throughs (`app/config/ffxiii2/shader_variants.txt`, shader hashes and numbers only) plus every shader's generic variant, compiled for the Switch GPU with the console's uam |
+| `switch`  | the NRO (devkitA64, link-time optimisation + the profile-guided optimisation profile in `pgo-inplace/`) |
 | `package` | the SD card folder |
 | `sdcard`  | (with `-SdCard`) copies it to your SD card |
 | `cleanup` | deletes everything the build made except the SD folder: the generated code, the build folders, the shader work files, the extracted modules — and the downloaded tools (keep them with `-KeepTools`) |
@@ -117,7 +164,7 @@ again: it continues after the last finished step (`-From <step>` redoes from a s
 
 About **15 GB free** (the 8.7 GB of game files in it stay: they go on your SD card), **about 7 GB with
 `-NoGameFiles`** (your game files are already on the SD card), plus about 2.5 GB while devkitPro is installed locally.
-At the end only the SD folder is left (about 9 GB with the game files, 150 MB without).
+At the end only the SD folder is left (about 9.5 GB with the game files, 0.9 GB without).
 
 ### Options
 
@@ -156,90 +203,54 @@ applet: the game needs the full memory. Atmosphère is required. Logs go to `/sw
 
 ## In the game: the options menu
 
-Press **Start + Select** together at any time to open or close the options menu (on the PC build: F8). While it is
-open the game gets no controller input. **D-pad** moves between lines, **A** changes the selected line, **B** goes back,
-**Save** writes your choices into `/switch/ffxiii2-nx/ffxiii2.toml` (other lines of that file stay as they are).
-Lines marked *(restart)* take effect the next time you start the game; all others change at once.
+Press **+** and **-** together at any time to open or close the options menu (or A+B+X+Y+L+R). While it is open the game gets no controller
+input. Most changes show at once, while the menu is open; the menu says which ones need a restart. It writes them into
+`/switch/ffxiii2-nx/ffxiii2.toml`.
 
-### Graphics
+| Page | What is there |
+|---|---|
+| **Settings** | resolution for handheld and TV (handheld default: 612 lines) or dynamic resolution, upscaling (bilinear, MAKO, FSR 1, FSR 3.1), anti-aliasing (SMAA, FXAA, CMAA2, TAA, MSAA), frame cap, frame generation, brightness, language, look of the menu |
+| **Controls** | every button, Xbox or letter layout, single Joy-Cons held sideways, rumble |
+| **Achievements** | the game's achievements and yours |
 
-| Line | Choices | What it does |
-|---|---|---|
-| **Render resolution** *(restart)* | 720p (native), 648p, **612p** (default), 540p | The height of the 3D image (the HUD and menus always stay at 720p). Lower = less GPU work and a softer picture. It stays fixed for the whole session (switching it while playing broke the battle picture once in testing). |
-| **Shadows** | Every frame (original), **far map every 2nd frame** (default), far map every 4th frame | How often the large, far shadow map is redrawn. Every 2nd frame saves about 1.3 ms per frame; far shadows then trail fast-moving objects by a frame. |
-| **Draw distance** | **Full** (original, default), 150 m, 100 m, 60 m | Placed objects (people, props) farther from the camera than this are not drawn. The town and landscape themselves are always drawn. |
-| **Level of detail (textures)** *(restart)* | **Original**, lower (+0.5), lowest (+1.0) | Distant textures switch to their smaller versions sooner: less GPU memory traffic, blurrier distance. |
-| **MSAA** *(restart)* | **2x** (the game's own), off | The game's 2x multisampling of the 3D image. Off: rougher edges, less GPU time and memory. |
-| **SMAA** | **Off**, on | Edge smoothing (SMAA 1x) of the finished 3D image before the HUD is drawn: smoother edges for a little GPU time. Works well together with MSAA off. |
-| **Upscaling** | **Bilinear** (default), bilinear + sharpen, FSR 1, FSR 1 sharp | How the picture is scaled to the screen when the render resolution is below 720p. *Sharpen* adds AMD FidelityFX RCAS sharpening (about +1.3 ms GPU per frame). *FSR 1* is AMD FidelityFX Super Resolution 1 (edge-adaptive EASU upscaling + RCAS, about +6.2 ms GPU per frame: sharper picture, can cost frames in GPU-heavy scenes). *FSR 1 sharp* uses stronger sharpening. Has no effect at 720p. |
-| **Text and HUD** | **Display resolution** (default), render resolution | Draws text, the HUD and the 2D screens at 1280x720 while the 3D image stays at the render resolution, so text is sharp at 612p. Not used together with sharpen / FSR. |
-| Animate distant characters, Level of detail (models) | — | Shown greyed: not available yet. |
+The CPU / GPU clock, draw distance and level of detail lines of version 1.1 are not in the new menu.
 
-### System
+All extras are off by default: the game looks as on the Xbox 360, at 612 lines in handheld mode. Other settings can be changed in
+`ffxiii2.toml`; the file explains them.
 
-| Line | Choices | What it does |
-|---|---|---|
-| **GPU clock** | **460 MHz** (stock, default), 537 MHz | Raises the Switch GPU clock while the game runs, set by the game itself (no sys-clk needed). The console's own clock comes back when the game closes. |
-| **CPU clock** | **1020 MHz** (stock, default), 1224 MHz, 1428 MHz, 1581 MHz, 1785 MHz | Raises the Switch CPU clock while the game runs, set by the game itself (no sys-clk needed). The console's own clock comes back when the game closes. GPU (460.8 MHz) and RAM (1331.2 MHz) stay at Nintendo's own handheld values. **1224 and 1428 MHz are an overclock — read the warning below.** |
+**Performance** (console, handheld, stock clocks, New Bodhum field): 25-27 fps, the beach fight 26-28 fps. New areas can stutter a little the first
+time: the console then compiles the shaders nobody has recorded yet and keeps them. How it was measured:
+[`docs/ultimate-sync.md`](docs/ultimate-sync.md); the older records are in [`docs/native/`](docs/native/).
 
-### Game and controls
+## Disclaimer
 
-| Line | Choices | What it does |
-|---|---|---|
-| **Language** *(restart)* | English, French, German, Spanish, Italian | The game's text and menu language (the European disc's languages). |
-| **DLC** *(restart)* | **On**, off | Uses the DLC packages in `/switch/ffxiii2-nx/dlc/` (installed by the game at its first start, about 3 minutes with a black screen). Off: the game sees no DLC. Without DLC packages this changes nothing. |
-| **Button layout** | Xbox positions, **by letter** | *Xbox positions*: the bottom face button confirms, as on the Xbox 360. *By letter*: the Switch's A button confirms. |
-| **Rumble** | **On**, off | Controller vibration. |
-
-Settings that are not in the menu (e.g. button remapping, single Joy-Con held sideways) can be changed directly in
-`ffxiii2.toml`; the file explains each key.
-
-**Performance** (console, handheld, New Bodhum field): about 25 fps at the stock CPU clock and about 29 fps at
-1428 MHz; the opening battle holds 30 fps at 1428 MHz. Details in [`docs/native/performance.md`](docs/native/performance.md)
-and [`docs/native/30fps-steps123-2026-11-10.md`](docs/native/30fps-steps123-2026-11-10.md).
-The full record of every performance change, its measured result and what was rejected is in
-[`docs/native/performance-playbook.md`](docs/native/performance-playbook.md).
-How the renderer was made to work (defect classes, fixes, diagnostics, checklist for another game):
-[`docs/native/rendering-playbook.md`](docs/native/rendering-playbook.md).
-
-## ⚠️ Overclocking: risks and disclaimer
-
-The **CPU clock** option runs the Switch's CPU above the clock Nintendo uses for games (1020 MHz). It is **off by
-default** and only active while you choose 1224, 1428, 1581 or 1785 MHz. Running a console out of specification can cause:
-
-- higher temperature and louder fan, faster battery drain, and shorter battery life over time;
-- instability (crashes, freezes) on some consoles, and in the worst case **damage to the console, the SD card or your
-  save data**;
-- behaviour that differs between console revisions; it was tested on one console only.
-
-Use it at your own risk. If the game becomes unstable, set **CPU clock** back to **1020 MHz (stock)**. Do not combine
-it with other overclocking tools (sys-clk and the like) at the same time.
+This version does not change the console's clocks. Tools that do (sys-clk and the like) can make the console hot and unstable and, in the worst
+case, damage it, the SD card or your saves: at your own risk.
 
 **Disclaimer: this software is provided "as is", without warranty of any kind (see the GPL-3.0 `LICENSE`). The
 author(s) and contributors take no responsibility for any damage to your console, SD card, save data, PC or anything
-else, or for any other loss, caused by using this project, its build scripts, the overclock option, custom firmware
+else, or for any other loss, caused by using this project, its build scripts, custom firmware
 or homebrew in general. You use all of it entirely at your own risk.**
 
 ## State
 
-This is the FFXIII-2-Native-Switch tree of 2026-11-10 (build p11): the register-argument codegen (P1) with its post
-passes, the XMA decoder on core 3, promoted indirect calls, window and code blocks on 2 MB boundaries, the options
-menu, optional DLC, FSR 1, the CPU clock toggle, and link-time + profile-guided optimisation (the profile in `pgo/` was
-recorded on the console in New Bodhum and the opening battle). The notes are in [`docs/native/`](docs/native/)
-(progress log, performance, rendering, options menu and DLC); the older notes of the k263 tree stay in `docs/`.
+Version 1.2 (2026-12-30): `renut_nx_ultimate_base` `7605338` with this game's own layer. What was changed, measured and left out is in
+[`docs/ultimate-sync.md`](docs/ultimate-sync.md). Not tested yet: TV mode, and DLC costumes on a console.
 
 ## Layout
 
-- `FFXIII-2-NX Builder.bat`, `build_switch.cmd`, `tools/gh/` — the builder window (`builder_gui.ps1`), the one-command
+- `build_switch.sh`, `FFXIII-2-NX Builder.command`, `tools/gh/build_switch.py` — the builder for Linux and macOS;
+  `tools/gh/build_host_tools.sh` makes its tools (`.github/workflows/host-tools.yml`).
+- `FFXIII-2-NX Builder.bat`, `build_switch.cmd`, `tools/gh/` — the Windows builder window (`builder_gui.ps1`), the one-command
   Switch build (`build_switch.ps1`, `iso_tool.py`), the prebuilt PC tools in `bin/` and the single-.exe launcher
   (`launcher/`).
 - `app/` — the game project: hooks, the renderer (`src/renut_engine`), the options menu, the codegen settings
   (`renut_config.toml`, `renut_manifest.toml`, `config/`), the native copies (`src/cpu/hot`); `app/generated*` is made
   by the build.
 - `sdk/` — the ReXGlue SDK fork with the Switch platform layer, its third-party sources in `sdk/thirdparty`.
-- `pgo/` — the PGO profile (GCC's branch counts of this port's own compiled code; no game data).
+- `natives/` — hand-written replacements of library functions, shared by the ports of this base.
+- `pgo-inplace/` — the PGO profile (GCC's branch counts of this port's own compiled code; no game data).
 - `tools/` — the build, shader, packaging, profiling and test tools.
-- `dist/switch/ffxiii2-nx/` — test and measurement configurations.
 - `docs/` — notes, investigations, the progress logs.
 
 ## Credits and licence
@@ -254,7 +265,9 @@ This port stands on the work of many people. Thank you to:
   All-Stars Racing Transformed ports.
 - **ChanseyIsTheBest and contributors** — renut_nx_ultimate_base (the SDK and renderer ports of 2026-11-16: event waits
   on an address, lock-free object lookups, the ring cleaner's take-over, the lock-free render queue, the SDK in LTO/PGO);
-  **recomp-nx** — tw2de_nx (uam's PressureSink, inert-draw skipping, the repeat-draw path).
+  **recomp-nx** — tw2de_nx (uam's PressureSink, inert-draw skipping, the repeat-draw path) and fnxf_xiii-2 (this
+  game's audio mixer in native code, effect code, prefetch rules).
+- **renderbag** — dxc-bin (DXC for Linux and macOS); **Astral** — the portable Python in the Linux and macOS tools.
 - **StevensND** — nfsmw-nx (the Switch layer of the SDK, the profiling and PGO method); **madelrandel-blip** —
   NFSMW Recompiled; **NebadasSwifty** — masseffect-nx.
 - **hedge-dev and contributors** — XenosRecomp (the shader translator), XenonRecomp, Unleashed Recompiled and its Switch
