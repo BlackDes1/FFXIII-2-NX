@@ -271,9 +271,11 @@ static constexpr std::u16string ResourceLocator(uint64_t module, std::u16string_
   Add(path, resource);
   return path;
 }
+#if !defined(_GLIBCXX_RELEASE) || _GLIBCXX_RELEASE >= 13  // libstdc++ 12's std::u16string is no constant expression
 static_assert(ResourceLocator(0, u"xam", u"a.xur") == u"file://media:/xam.xzp#a.xur" &&
               ResourceLocator(0x820000F0u, u"c", u"r") == u"section://820000F0,c#r" &&
               ResourceLocator(0x1A0u, u"", u"") == u"section://1A0,#" && ResourceLocator(1ull << 32, u"c", u"r") == u"section://0,c#r");
+#endif
 
 u32 keXamBuildResourceLocator(uint64_t module, std::u16string_view container,
                               std::u16string_view resource, mapped_void buffer_ptr,

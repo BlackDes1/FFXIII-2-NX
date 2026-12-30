@@ -19,6 +19,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # too (a toolchain-file flag would only reach a fresh build folder: CMake caches those). Checked after a build: the
 # flag in every compile command, and no `tbl vA, {vB}, vB` in a recompiled function. BANJO_SWITCH_EARLY_RA=ON puts
 # the compiler's default back.
+# FFXIII-2: every source path relative to the build folder, so that the PGO profile fits a build in any folder
+# (tools/relative_compile.py says why).
+if(REXGLUE_PLATFORM_SWITCH)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    get_filename_component(_ffns_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+    foreach(_ffns_lang C CXX)
+        set(CMAKE_${_ffns_lang}_COMPILER_LAUNCHER "${Python3_EXECUTABLE};${_ffns_root}/tools/relative_compile.py;${_ffns_root}")
+    endforeach()
+endif()
 option(BANJO_SWITCH_EARLY_RA "Leave GCC's AArch64 early register allocation pass on (Switch; miscompiles, see above)" OFF)
 # Line tables (-g1) for the three hot renderer files, so tools/switch_hot_lines.py can say where inside a function a
 # console profile's samples fall. -g does not change the generated code: an ELF built with this ON has every function
@@ -1612,7 +1621,7 @@ if(REXGLUE_PLATFORM_SWITCH)
         string(SHA256 _banjo_pgo_here "${_banjo_pgo_drive}${_banjo_pgo_rest}")
         if(EXISTS "${_banjo_pgo_profile}/source_root.sha256")
             file(STRINGS "${_banjo_pgo_profile}/source_root.sha256" _banjo_pgo_there LIMIT_COUNT 1)
-            if(NOT _banjo_pgo_there STREQUAL _banjo_pgo_here)
+            if(NOT _banjo_pgo_there STREQUAL _banjo_pgo_here AND NOT _banjo_pgo_there STREQUAL "relative")
                 set(_banjo_pgo_why "BANJO_PGO=use: the profile in ${_banjo_pgo_profile} was trained by a build of sources "
                         "at another path than ${_banjo_pgo_root}: GCC would drop most of it without a word. Build at that "
                         "path (tools/with_drive.py gives another PC its drive letter), or train again here "

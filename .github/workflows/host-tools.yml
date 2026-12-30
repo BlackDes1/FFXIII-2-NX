@@ -17,7 +17,7 @@ jobs:
         include:
           - {os: ubuntu-22.04, name: linux-x64}
           - {os: ubuntu-22.04-arm, name: linux-arm64}
-          - {os: macos-14, name: macos-arm64}
+          - {os: macos-15, name: macos-arm64}
           - {os: macos-15-intel, name: macos-x64}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -41,11 +41,11 @@ jobs:
       - name: the archive
         run: |
           tar -C host -czf "host-tools-${{ matrix.name }}.tar.gz" .
-          shasum -a 256 "host-tools-${{ matrix.name }}.tar.gz"
+          shasum -a 256 "host-tools-${{ matrix.name }}.tar.gz" | tee "host-tools-${{ matrix.name }}.sha256"
       - name: into the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "Builder tools for Linux and macOS" \
             --notes "Downloaded by the builder (tools/gh/build_switch.py) by itself; you do not need these files. Built from this repository by .github/workflows/host-tools.yml. No game data." || true
-          gh release upload "$TAG" "host-tools-${{ matrix.name }}.tar.gz" --clobber
+          gh release upload "$TAG" "host-tools-${{ matrix.name }}.tar.gz" "host-tools-${{ matrix.name }}.sha256" --clobber
