@@ -20,9 +20,8 @@ case "$(uname -m)" in x86_64|amd64) A=x64 FLAGS=-march=x86-64-v2 ;; arm64|aarch6
     *) echo "no compiler for $(uname -m)" >&2; exit 1 ;; esac
 mkdir -p "$OUT" "$W"
 OUT="$(cd "$OUT" && pwd)"
-LINK=(); [ -n "$MAC" ] || LINK=(-DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc")
 
-cfg() { cmake -S "$1" -B "$W/$2" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ${LINK[@]+"${LINK[@]}"} "${@:3}"; }
+cfg() { cmake -S "$1" -B "$W/$2" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "${@:3}"; }
 clone() {  # url commit folder
     [ -d "$3/.git" ] || git init -q "$3"
     git -C "$3" fetch -q --depth 1 "$1" "$2" && git -C "$3" checkout -q FETCH_HEAD
@@ -41,7 +40,7 @@ cp "$W/zstd/programs/zstd" "$OUT/"
 "$CC" -O2 -shared -fPIC "$ROOT/tools/fnv1a64.c" -o "$OUT/fnv1a64.so"
 
 echo "== args_late"
-"$CXX" -std=c++20 -O2 ${MAC:+-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-13.3}} $([ -n "$MAC" ] || echo -static-libstdc++ -static-libgcc) \
+"$CXX" -std=c++20 -O2 ${MAC:+-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-13.3}} \
     -I "$ROOT/sdk/thirdparty/fmt/include" "$ROOT/tools/args_late.cpp" -o "$OUT/args_late"
 
 echo "== spirv-cross"

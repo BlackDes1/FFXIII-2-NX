@@ -1,5 +1,5 @@
 # The builder's PC tools for Linux and macOS (tools/gh/build_host_tools.sh; no game data in any of them). build_switch.py
-# downloads them from the release named in tools/gh/host_tools.json and checks their SHA-256.
+# downloads them from the release named in tools/gh/host_tools.txt and checks their SHA-256.
 name: host-tools
 on:
   workflow_dispatch:

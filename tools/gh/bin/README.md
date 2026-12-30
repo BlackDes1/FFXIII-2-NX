@@ -1,7 +1,7 @@
 # Prebuilt PC tools (Windows x64)
 
 The ones for Linux and macOS are made by `.github/workflows/host-tools.yml` with `tools/gh/build_host_tools.sh`; the
-builder downloads them (`tools/gh/host_tools.json`).
+builder downloads them (`tools/gh/host_tools.txt`).
 
 `tools/gh/build_switch.ps1` builds only the Switch version, so it does not compile the PC tools of the code and shader
 chain: they are here, built from this repository's own sources (no game data in any of them). They need the
