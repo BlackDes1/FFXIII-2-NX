@@ -60,7 +60,7 @@ clone https://github.com/renderbag/dxc-bin.git $DXC_BIN "$W/dxc-bin"
 rm -rf "$W/xenos-src" && cp -R "$ROOT/app/thirdparty/reblue-XenosRecomp" "$W/xenos-src"
 rm -rf "$W/xenos-src/thirdparty/dxc-bin" && cp -R "$W/dxc-bin" "$W/xenos-src/thirdparty/dxc-bin"
 RPATH='$ORIGIN'; [ -z "$MAC" ] || RPATH='@loader_path'
-cfg "$W/xenos-src" xenos -DXENOS_RECOMP_RENUT=ON -DXENOS_RECOMP_DXIL=OFF -DCMAKE_BUILD_RPATH="$RPATH" -DCMAKE_SKIP_BUILD_RPATH=OFF \
+cfg "$W/xenos-src" xenos -DBUILD_SHARED_LIBS=OFF -DXENOS_RECOMP_RENUT=ON -DXENOS_RECOMP_DXIL=OFF -DCMAKE_BUILD_RPATH="$RPATH" -DCMAKE_SKIP_BUILD_RPATH=OFF \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="$RPATH"
 cmake --build "$W/xenos" --target XenosRecomp
 cp "$W/xenos/XenosRecomp/XenosRecomp" "$OUT/"
