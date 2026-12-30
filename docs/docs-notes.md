@@ -4,7 +4,7 @@ The running record of decisions and discoveries. Details and history: `docs/ffxi
 `docs/progress-log.md` (dated), `docs/verification-matrix.md` (Xbox 360 vs PC vs Switch).
 
 ## Paths (verified 2026-11-05)
-- Working tree: `Port\Works\ffxiii2-k` (PC; no git there) and the cloud copy `/home/claude/ffxiii2-k` (local git,
+- Working tree: `Port\Works\ffxiii2-k` (PC; no git there) and the cloud copy `/home/user/ffxiii2-k` (local git,
   branch `master`, the source of truth; synced to the PC by tar + MD5-checked copies). `Port\Works\ffxiii2-nx` is the
   older first tree, kept; its `out\` holds the job runner (`run_job.cmd`, `out\job.txt`, `out\job_*.log`).
 - Base: `Port\katamari-nx-main`; reNut: `Port\renut-nx-master`. Game data: `Works\game_root` (disc + TU6 xexp),

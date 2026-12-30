@@ -160,7 +160,7 @@
 - (done) Job k157 (started 16:17 PC time): selftest PASS on Windows, sysmodules installed, ffxiii2.toml = renut.toml
   (flicker test C in before_k157), rest of the scan, switch_shaders -Scan (complete set), Switch build, cache rc5, Ryujinx r20.
 - Lost with the old cloud container (re-done 2026-11-05 15:10): switch_shaders.ps1 -Scan, renut_switch_shader_cache.py
-  --cpp/--all. Progress-log rows after 10:40 UTC exist only as CLAUDE.md's summary.
+  --cpp/--all. Progress-log rows after 10:40 UTC exist only as the project notes' summary.
 
 ## Flicker (none of tests A/B/C stops it: user, 2026-11-05)
 - Video 2026110513383000_s.mp4 (Bahamut battle): the bad frames lose the smoke layer **above y ~ 336** (the sky with
@@ -173,7 +173,7 @@
 # (previous handoff, 2026-11-05 ~09:20 UTC)
 
 ## Where things are
-- Cloud `/home/claude/ffxiii2-k` (git `master`, source of truth, not pushed: push access to `BlackDes1/FFXIII-2-NX` was
+- Cloud `/home/user/ffxiii2-k` (git `master`, source of truth, not pushed: push access to `BlackDes1/FFXIII-2-NX` was
   refused by the session's permission check; needs the user's grant). PC `Port\Works\ffxiii2-k` (no git; synced by
   `Works\_xfer\k_syncNNN.tar`). Jobs: `Works\ffxiii2-nx\run_job.cmd` reads `out\job.txt` (single quotes only, commit
   from a uniquely named staged file; double-click at (156, 398) in the `ffxiii2-nx` Explorer window).

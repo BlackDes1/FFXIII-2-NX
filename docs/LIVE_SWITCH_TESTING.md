@@ -1,6 +1,6 @@
 # Live Nintendo Switch testing (ffxiii2-nx)
 
-Written 2026-11-05. This adds live console testing to the project. It does not change the plan in CLAUDE.md or
+Written 2026-11-05. This adds live console testing to the project. It does not change the plan in the project notes or
 HANDOFF.md: after every change, the console is still the authority for performance. Builds that change the picture
 still need the user's decision.
 
@@ -184,12 +184,12 @@ Expected:
 
 ## 7. Connecting from the development session
 
-- Claude writes a job line, for example
+- A job line is written, for example
   `Push-Location ..\ffxiii2-k; C:\Python314\python.exe tools\switch_remote\switch.py status; Pop-Location`, and
   commits it as `out\job.txt`.
 - The runner executes it. With `out\watch.flag` present, it picks up each new `job.txt` within 5 s, without a
   double-click.
-- Claude reads `out\job_*.log`.
+- The result is in `out\job_*.log`.
 
 Interactive use from a terminal in `Works\ffxiii2-k` works the same way.
 

@@ -81,7 +81,6 @@
 - Rebuild DKSH precompiled cache (`tools/deko3d_variant_cache.py` -> `deko3d_shaders.bin`) with the new `uam.exe` and new `deko3d_glsl.bin` (required to eliminate runtime `uam` stalls on hardware).
 - Real Switch console A/B: `renut_direct = true` vs `false` on heaviest scene (New Bodhum / Valhalla battle), console profile for hot lists / `prefetch_ahead.txt` (`tools/runahead_rules.py`) / `stall_loads.py --write`, PGO/BOLT training, and `fnxf_xiii_2_copy_kernel_cpu` A/B.
 - PC build + `tools/run_pc_verify.ps1` + CG-13 / near-exact censuses.
-- See `docs/handoff-for-claude.md` for full continuation details.
 
 ## Recovery after the first console test (2026-12-29)
 

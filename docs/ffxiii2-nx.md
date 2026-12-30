@@ -14,7 +14,7 @@ here; its code stays where it is.
 
 | What | Decision | Why |
 |---|---|---|
-| Port folder | `Works\ffxiii2-k` (the user's PC), `/home/claude/ffxiii2-k` (the cloud copy, local git only) | next to the earlier tree, which stays as the reference; no push without the user's say |
+| Port folder | `Works\ffxiii2-k` (the user's PC), `/home/user/ffxiii2-k` (the cloud copy, local git only) | next to the earlier tree, which stays as the reference; no push without the user's say |
 | Internal project name | `renut` (as katamari-nx, banjo-nx) | their CMake, post-codegen passes and renderer glue name `renut_*` files and targets; the NRO and SD folder become ffxiii2-nx in step 2 |
 | `app/assets` | a junction to `Works\game_root` | the disc's files with the TU6 `.xexp` beside each `.xex` (the SDK applies them at codegen and at run time) |
 | Zone modules | `[[modules]]` z0070/z0130/z0160/z0161 in `app/renut_manifest.toml`, code in `app/generated_zones/<module>` | all four load at 0x88800000; codegen once per module (`--target`), then `tools/ffxiii2_post_codegen_modules.py` (from the earlier tree) |

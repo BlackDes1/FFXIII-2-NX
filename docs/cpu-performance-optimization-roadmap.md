@@ -79,7 +79,7 @@ available).
 | k250v | Console run, 2026-11-07 21:34. The build the user has (PGO + LTO, 541 native copies, ABI sync, hand matmul, compile core 3, dynamic resolution). 300 s scripted battle. `rex_profile.log`: per-thread CPU every 10 s, no stack sampling. |
 | k247s | Console run, 17:57. PGO build with the 1 ms stack sampler (`switch_profile_stacks`). Symbolized with `tools/switch_hot_symbols.py` into `out/k247s_hot_main.txt`, `_all.txt`, `_x.txt`. |
 | k246b | Console run, 15:27. Everyday build with the stack sampler (`out/k246b_hot_main150.txt`). |
-| Source | `/home/claude/src` (the cloud copy of app + sdk, 2026-11-03..07) and files staged from the PC before it went off: `app/generated/hot/n_829FFA58.h`, `app/CMakeLists.txt`, `queued.cpp`, `docs/*`. |
+| Source | `/home/user/src` (the cloud copy of app + sdk, 2026-11-03..07) and files staged from the PC before it went off: `app/generated/hot/n_829FFA58.h`, `app/CMakeLists.txt`, `queued.cpp`, `docs/*`. |
 
 ---
 
@@ -149,7 +149,7 @@ Status vocabulary:
 | Optimization | Status | Previous investigation / evidence | Remaining potential | More work? |
 |---|---|---|---|---|
 | Static recompilation (rexglue codegen + `tools/post_codegen.py` passes: inline leaves, inline memcalls, store cards, spin polls, flush-flow) | Implemented | Since 2026-11-02 | See section 4 (codegen options) | Yes |
-| Codegen: ctr / xer / reserved / cr as locals, skip_msr (CLAUDE.md 3.4) | Implemented | | | No |
+| Codegen: ctr / xer / reserved / cr as locals, skip_msr (the project notes 3.4) | Implemented | | | No |
 | Codegen: **non_volatile_as_local / non_argument_as_local** | **Exists, not used for FF (INFERRED)** | SDK default `false` (`sdk/include/rex/codegen/config.h:192`); copies still call `__savegprlr_N` | VERY HIGH | Yes, rank 1 |
 | Codegen: args_in_registers (`sdk/src/codegen/args_in_registers.cpp`) | Exists; FF status UNKNOWN | | HIGH if off | Check |
 | Codegen: fp_moves_modeless (`diet_ops.h`; SA2 spent 20–26 % after FPCR writes) | Exists; FF status UNKNOWN | | HIGH if off | Check |
@@ -176,7 +176,7 @@ Status vocabulary:
 | Native XAudio SRC / reverb (`banjo_native_xaudio_src`, `banjo_native_reverb`) | Exists, not used for FF (addresses are another game's) | FF's mixer: sub_82BB4008 27 % + sub_82A34BB0 25 % of the audio thread | MEDIUM (cores 0–2 load) | Rank 7 |
 | banjo direct state / native D3D draws / API clear / resolve | Exists, off for FF (log) | banjo-nx's PM4 path, not Renut's | UNKNOWN, mostly not applicable to Renut | No |
 | 39-bit guest window (one 0x120000000 reservation, base + zero-extended address) | Implemented | PERF_30FPS | None | No |
-| D-003 band, D-006 stream attach, shadow atlas, depth-bind lock, split-screen identity (k229) | Rendering investigations (unresolved / suspected / fixed) | `docs/diagnostics/BUGS.md`, `claude/RENDERER_ARCHITECTURE.md` | Not CPU items; not repeated here. Any renderer change below must keep the k229 origin identity and D-007 / D-008 copies. | — |
+| D-003 band, D-006 stream attach, shadow atlas, depth-bind lock, split-screen identity (k229) | Rendering investigations (unresolved / suspected / fixed) | `docs/diagnostics/BUGS.md`, `notes/RENDERER_ARCHITECTURE.md` | Not CPU items; not repeated here. Any renderer change below must keep the k229 origin identity and D-007 / D-008 copies. | — |
 
 ---
 

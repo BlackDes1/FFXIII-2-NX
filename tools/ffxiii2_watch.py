@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FFXIII-2: runs the jobs Claude leaves in out/watch/job.json (PC work) and out/watch/console.json (the Switch), one at a
+"""FFXIII-2: runs the jobs left in out/watch/job.json (PC work) and out/watch/console.json (the Switch), one at a
 time in each, on this PC (the build tools and the home
 network are only reachable from here). Start it with tools/ffxiii2_watch.cmd; close the window or create out/watch/stop to end it.
 It ends by itself after 6 hours without a job.

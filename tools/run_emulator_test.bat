@@ -1,8 +1,8 @@
 @echo off
 rem banjo-nx: starts the Switch emulator (Ryujinx / Ryubing) on the test NRO in its SD card folder.
 rem The NRO's renut.toml there drives the menus (input_script), writes a capture every 15 s and its logs into
-rem %APPDATA%\Ryujinx\sdcard\switch\banjo-nx\ ; Claude records the window and reads the results afterwards.
-rem Double-click it yourself: Claude does not start the emulator (an unofficial build).
+rem %APPDATA%\Ryujinx\sdcard\switch\banjo-nx\ ; the window is recorded and the results read afterwards.
+rem Double-click it yourself: the jobs do not start the emulator (an unofficial build).
 set "NRO=%APPDATA%\Ryujinx\sdcard\switch\banjo-nx\banjo-nx.nro"
 set "EXE=D:\New folder\ryujinx-canary-1.3.351\publish\Ryujinx.exe"
 if not exist "%EXE%" set "EXE=D:\New folder\ryujinx-canary-1.3.351\Ryujinx.exe"

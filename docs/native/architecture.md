@@ -176,7 +176,7 @@ risk · visual regression risk.
 
 ```
 FFXIII-2-Native-Switch/
-  Claude.md                  continuity file
+  Notes.md                   continuity file
   docs/                      architecture, roadmap, performance, rendering, isolation, progress-log, handoffs/
   research/                  PC / PS3 / reference-port notes
   codegen/                   copied rexglue frontend + codegen config for FF (P1)

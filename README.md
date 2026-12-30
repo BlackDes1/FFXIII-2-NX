@@ -219,7 +219,7 @@ The CPU / GPU clock, draw distance and level of detail lines of version 1.1 are 
 All extras are off by default: the game looks as on the Xbox 360, at 612 lines in handheld mode. Other settings can be changed in
 `ffxiii2.toml`; the file explains them.
 
-**Performance** (console, handheld, stock clocks, New Bodhum field): 25-27 fps, the beach fight 26-28 fps. New areas can stutter a little the first
+**Performance** (console, handheld, stock clocks, New Bodhum field): 25-26 fps on average, the beach fight 29 fps. New areas can stutter a little the first
 time: the console then compiles the shaders nobody has recorded yet and keeps them. How it was measured:
 [`docs/ultimate-sync.md`](docs/ultimate-sync.md); the older records are in [`docs/native/`](docs/native/).
 
