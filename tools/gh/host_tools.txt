@@ -1,5 +1,5 @@
 # The archives of .github/workflows/host-tools.yml: <system> <SHA-256> <address>
-linux-arm64 eea13f3a3e75898d550550d5a65aab2e57fe337da65931e9847b4d512f2f78c7 https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-linux-arm64.tar.gz
-linux-x64 e5c7084f8e805208dbcb3928ea25214152ac7dfa3feb60fa8be270847914ba48 https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-linux-x64.tar.gz
-macos-arm64 d98f94f604d0fa4d3525fb0ba6959e9e94e66537d998093837486d458539473c https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-macos-arm64.tar.gz
-macos-x64 552d25ee4feabcc651c0ce26087d052516d7f0f1aa4ce4e3abbdf1c74bc8de5b https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-macos-x64.tar.gz
+linux-arm64 1d4b8a1706d2bd1baa64ab0be2289a93936306e5adb9ee3f1db2ee35209454b5 https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-linux-arm64.tar.gz
+linux-x64 e640317666ac772c4b97f8cb96f66352d6d769d985bd34a8d456e4aa4ba14f1a https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-linux-x64.tar.gz
+macos-arm64 9b74ad68705d742e4c7f4e883a96c2275a43479d63569c7f75cd7e4e491f34d7 https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-macos-arm64.tar.gz
+macos-x64 dae1c02420fd01e5bd092713425e5057c7616c0a3f522c960c86fe1d06bc841c https://github.com/BlackDes1/FFXIII-2-NX/releases/download/host-tools-1/host-tools-macos-x64.tar.gz
