@@ -1,0 +1,24 @@
+# The Linux / macOS builder as far as it goes without a game: its tools, the devkitPro installation, and that it stops at the
+# missing game files with a clear message.
+name: builder-test
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-tools]
+    paths: [build_switch.sh, tools/gh/build_switch.py, tools/gh/host_tools.txt, .github/workflows/builder-test.yml]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build_switch.sh --help
+      - run: |
+          mkdir -p "no game"; touch "no game/x"
+          ./build_switch.sh --iso "no game" --update "no game" --yes 2>&1 | tee log.txt || true
+          grep -q "no default.xex in" log.txt
+          grep "devkitPro .*GCC" log.txt
